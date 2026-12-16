@@ -46,15 +46,24 @@ pub struct Line {
     pub id: u64,
     pub unit: u64,
     pub time: String,
+    pub day: String,
+    pub lane: u32,
     pub text: String,
     pub level: usize,
     pub heading: bool,
+    pub kind: crate::rich::Kind,
 }
 #[derive(Default)]
 pub struct Journal {
     pub recording: Option<crate::archive::Recording>,
     pub timeline: bool,
+    pub expanded: bool,
+    pub full_scroll: usize,
+    pub markers: std::collections::BTreeMap<u64, (usize, String)>,
+    pub lane: u32,
+    contexts: std::collections::HashMap<u32, (u64, bool, bool)>,
     pub truncated: bool,
+    syntax: std::collections::HashMap<u32, crate::rich::Context>,
     pub peek: Option<u64>,
     pub jump: Option<u64>,
     pub reveal: bool,
@@ -83,14 +92,25 @@ impl Journal {
             self.reveal = true;
             self.peek = None;
         }
+        let context = self.syntax.entry(self.lane).or_default();
+        let kind = if heading {
+            context.command(&text);
+            crate::rich::Kind::Plain
+        } else {
+            context.classify(&text)
+        };
         let level = level(&text);
+        let now = Local::now();
         self.rows.push_back(Line {
             id: self.next,
             unit: self.unit,
-            time: Local::now().format("%H:%M:%S").to_string(),
+            time: now.format("%H:%M:%S").to_string(),
+            day: now.format("%Y-%m-%d").to_string(),
+            lane: self.lane.max(1),
             text,
             level,
             heading,
+            kind,
         });
         if let Some(rec) = &mut self.recording {
             rec.batch.rows.push(self.rows.back().unwrap().clone());
@@ -114,6 +134,7 @@ impl Journal {
             return;
         };
         self.marks.remove(&old.id);
+        self.markers.remove(&old.id);
         self.folded.remove(&old.id);
         if self.peek == Some(old.id) {
             self.peek = None;
@@ -127,6 +148,16 @@ impl Journal {
         if self.read.hit == Some(old.id) {
             self.read.hit = None;
         }
+    }
+    pub fn enter(&mut self, lane: u32) {
+        if self.lane == lane {
+            return;
+        }
+        self.contexts
+            .insert(self.lane, (self.unit, self.awaiting_echo, self.raw_enter));
+        (self.unit, self.awaiting_echo, self.raw_enter) =
+            self.contexts.remove(&lane).unwrap_or_default();
+        self.lane = lane;
     }
     pub fn contains(&self, id: u64) -> bool {
         self.rows.binary_search_by_key(&id, |row| row.id).is_ok()
@@ -142,7 +173,8 @@ impl Journal {
         // The interactive shell can echo a submitted command, once. Never
         // suppress later output just because its suffix matches the command.
         if std::mem::take(&mut self.awaiting_echo)
-            && let Some(prev) = self.rows.back()
+            && let Ok(index) = self.rows.binary_search_by_key(&self.unit, |r| r.id)
+            && let Some(prev) = self.rows.get(index)
             && prev.heading
             && text.trim_end().ends_with(prev.text.trim_end())
         {
@@ -198,6 +230,7 @@ impl Journal {
             timeline: self.timeline,
             recording: self.recording.take(),
             next: self.next,
+            lane: self.lane,
             ..Self::default()
         };
     }
@@ -276,14 +309,31 @@ pub enum Status {
     Closed(String),
 }
 pub struct Tab {
-    pub title: String,
-    pub draft_cursor: Option<(usize, bool)>,
+    pub current: Terminal,
+    pub others: Vec<Terminal>,
+    pub next_lane: u32,
+    pub log: Journal,
+    pub mode: Mode,
     pub unread: u64,
+    pub title: String,
+}
+impl std::ops::Deref for Tab {
+    type Target = Terminal;
+    fn deref(&self) -> &Self::Target {
+        &self.current
+    }
+}
+impl std::ops::DerefMut for Tab {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.current
+    }
+}
+pub struct Terminal {
+    pub lane: u32,
+    pub draft_cursor: Option<(usize, bool)>,
     pub profile: Profile,
     pub status: Status,
-    pub mode: Mode,
     pub parser: vt100::Parser<ShellEvents>,
-    pub log: Journal,
     pub files: Browser,
     pub draft: String,
     pub suggest: Option<usize>,
@@ -320,25 +370,46 @@ fn cursor_text(screen: &vt100::Screen, cols: u16) -> String {
         }
     }
     text.truncate(text.trim_end().len());
+    text.shrink_to_fit();
     text
 }
 impl Tab {
+    #[cfg(test)]
     pub fn new(profile: Profile) -> Self {
+        Self::with_history(profile, false)
+    }
+    pub fn with_history(profile: Profile, long: bool) -> Self {
+        Self {
+            title: profile.name.clone(),
+            current: Terminal::new(profile, 1, long),
+            others: vec![],
+            next_lane: 2,
+            unread: 0,
+            mode: Mode::Screen,
+            log: Journal {
+                timeline: true,
+                lane: 1,
+                ..Default::default()
+            },
+        }
+    }
+}
+impl Terminal {
+    pub fn new(profile: Profile, lane: u32, long: bool) -> Self {
         let decoder = profile
             .gbk
             .then(|| encoding_rs::GBK.new_decoder_without_bom_handling());
         Self {
-            title: profile.name.clone(),
+            lane,
             draft_cursor: None,
-            unread: 0,
             profile,
             status: Status::Connecting,
-            mode: Mode::Screen,
-            parser: vt100::Parser::new_with_callbacks(nz(26), nz(96), 3000, ShellEvents::default()),
-            log: Journal {
-                timeline: true,
-                ..Journal::default()
-            },
+            parser: vt100::Parser::new_with_callbacks(
+                nz(26),
+                nz(96),
+                if long { 3000 } else { 1000 },
+                ShellEvents::default(),
+            ),
             files: Browser::default(),
             draft: String::new(),
             suggest: None,
@@ -379,11 +450,6 @@ impl Tab {
         );
         Ok(())
     }
-    pub fn disconnect(&mut self) {
-        self.link = None;
-        self.status = Status::Closed("已断开".into());
-        self.files = Browser::default();
-    }
     pub fn write(&mut self, data: Vec<u8>) -> Result<()> {
         self.parser.screen_mut().set_scrollback(0);
         self.selection = None;
@@ -392,12 +458,6 @@ impl Tab {
         }
         self.send(Input::Data(data))
     }
-    pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
-        if data == b"\r" && !self.parser.screen().alternate_screen() {
-            self.log.raw_enter = true;
-        }
-        self.write(data)
-    }
     pub fn encode(&self, text: &str) -> Vec<u8> {
         if self.profile.gbk {
             encoding_rs::GBK.encode(text).0.into_owned()
@@ -405,12 +465,21 @@ impl Tab {
             text.as_bytes().to_vec()
         }
     }
+}
+impl Tab {
+    pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
+        if data == b"\r" && !self.parser.screen().alternate_screen() {
+            self.log.raw_enter = true;
+        }
+        self.write(data)
+    }
     pub fn execute(&mut self, cmd: &str) -> Result<Entry> {
         ensure!(
             !cmd.trim().is_empty() && !cmd.contains(['\r', '\n', '\0']),
             "请输入单行命令"
         );
-        self.write(self.encode(&format!("{cmd}\r")))?;
+        self.current
+            .write(self.current.encode(&format!("{cmd}\r")))?;
         let time = Local::now().format("%m-%d %H:%M:%S").to_string();
         self.log.command(cmd);
         self.running = Some((time.clone(), Instant::now()));
@@ -424,6 +493,33 @@ impl Tab {
             ..Entry::default()
         })
     }
+    #[cfg(test)]
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.current.feed(bytes, &mut self.log)
+    }
+    pub fn poll(&mut self) -> Option<String> {
+        let before = self.log.next;
+        let mut notice = self.log.update_ai();
+        for lane in self
+            .others
+            .iter_mut()
+            .chain(std::iter::once(&mut self.current))
+        {
+            if let Some(msg) = lane.poll(&mut self.log) {
+                notice = Some(msg);
+            }
+        }
+        self.log.enter(self.current.lane);
+        if let Some(rec) = &mut self.log.recording {
+            rec.flush();
+        }
+        self.unread = self
+            .unread
+            .saturating_add(self.log.next.saturating_sub(before));
+        notice
+    }
+}
+impl Terminal {
     pub fn resize(&mut self, (cols, rows): Size) {
         if self.size != (cols, rows)
             && self.status == Status::Live
@@ -434,8 +530,9 @@ impl Tab {
             self.selection = None;
         }
     }
-    pub fn feed(&mut self, bytes: &[u8]) {
-        if let Some(rec) = &mut self.log.recording {
+    fn feed(&mut self, bytes: &[u8], log: &mut Journal) {
+        log.enter(self.lane);
+        if let Some(rec) = &mut log.recording {
             rec.batch.raw.extend_from_slice(bytes);
         }
         let mut utf = String::new();
@@ -457,17 +554,17 @@ impl Tab {
                 let screen = self.parser.screen();
                 if !screen.alternate_screen() {
                     let text = cursor_text(screen, self.size.0);
-                    self.log.record(text);
+                    log.record(text);
                 }
                 self.parser.process(b"\n");
             } else {
                 self.parser.process(part);
             }
         }
-        if let Some(rec) = &mut self.log.recording
+        if let Some(rec) = &mut log.recording
             && !self.parser.screen().alternate_screen()
         {
-            rec.batch.tail = cursor_text(self.parser.screen(), self.size.0);
+            rec.tail(self.lane, cursor_text(self.parser.screen(), self.size.0));
         }
         if scroll > 0 {
             let added = self.parser.screen().scrollback_len().saturating_sub(before);
@@ -484,9 +581,8 @@ impl Tab {
         self.files.status = "正在处理…".into();
         Ok(())
     }
-    pub fn poll(&mut self) -> Option<String> {
-        let before = self.log.next;
-        let mut notice = self.log.update_ai();
+    fn poll(&mut self, log: &mut Journal) -> Option<String> {
+        let mut notice = None;
         for _ in 0..32 {
             let Some(link) = &self.link else {
                 break;
@@ -497,7 +593,7 @@ impl Tab {
                     self.since = Instant::now();
                 }
                 Ok(Event::Verify(fp)) => self.status = Status::Verify(fp),
-                Ok(Event::Output(data)) => self.feed(&data),
+                Ok(Event::Output(data)) => self.feed(&data, log),
                 Ok(Event::Notice(msg)) => notice = Some(msg),
                 Ok(Event::File(reply)) => {
                     if !matches!(reply, Reply::Progress(_)) {
@@ -531,12 +627,6 @@ impl Tab {
                 }
             }
         }
-        if let Some(rec) = &mut self.log.recording {
-            rec.flush();
-        }
-        self.unread = self
-            .unread
-            .saturating_add(self.log.next.saturating_sub(before));
         notice
     }
 }

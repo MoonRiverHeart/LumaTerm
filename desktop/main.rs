@@ -1,15 +1,19 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 mod ai;
 mod app;
 mod archive;
+mod chrome;
 mod config;
 mod files;
+mod filters;
+mod lanes;
 mod library;
 mod mono;
 mod motion;
 mod reading;
 mod recordings;
+mod rich;
 mod session;
 mod switcher;
 mod telnet;
@@ -23,7 +27,7 @@ use app::{App, Confirm, Page};
 use luma_ui::{Context, Event, Pixmap};
 use softbuffer::Surface;
 use std::{num::NonZeroU32, rc::Rc, time::Instant};
-use terminal::{Mode, Status};
+use terminal::Mode;
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize},
@@ -46,13 +50,15 @@ struct Desktop {
     ui: Context,
     mods: ModifiersState,
     err: Option<Box<dyn std::error::Error>>,
-    transition: motion::Transition,
+    last_click: Option<(Instant, [f32; 2])>,
 }
 
 fn main() -> Result<()> {
     let events = EventLoop::<()>::with_user_event().build()?;
     let mut app = App::load(events.create_proxy());
-    if std::env::args().any(|s| s == "--local") {
+    let local = std::env::args().any(|s| s == "--local");
+    app.startup(local);
+    if local {
         app.local();
     }
     let mut desktop = Desktop {
@@ -61,7 +67,7 @@ fn main() -> Result<()> {
         ui: Context::default(),
         mods: ModifiersState::empty(),
         err: None,
-        transition: Default::default(),
+        last_click: None,
     };
     events.run_app(&mut desktop)?;
     desktop.app.flush();
@@ -89,25 +95,42 @@ impl Desktop {
             display.pix = Some(Pixmap::new(size.width, size.height).ok_or("窗口尺寸无效")?);
         }
         let pix = display.pix.as_mut().unwrap();
+        self.app.chrome.zoomed = w.is_maximized();
+        let scale = w.scale_factor() as f32;
         let previous = self.app.view_id();
-        let mut again = self
-            .ui
-            .render(pix, w.scale_factor() as f32, |ui| self.app.view(ui));
-        if self.app.view_id() != previous {
-            again |= self
-                .ui
-                .render(pix, w.scale_factor() as f32, |ui| self.app.view(ui));
+        let backdrop = |p: &Pixmap| {
+            let mut bg = p.clone();
+            for px in bg.data_mut().as_chunks_mut::<4>().0 {
+                for c in &mut px[..3] {
+                    *c = (*c as u16 * 108 / 255) as u8;
+                }
+            }
+            bg
+        };
+        if self.app.overlay() && self.app.chrome.snapshot.is_none() {
+            self.app.chrome.snapshot = Some(backdrop(pix));
         }
-        let fade = self.transition.amount(&self.app);
-        let base = widgets::palette(self.app.config.light).background;
+        let mut again = self.ui.render(pix, scale, |ui| self.app.view(ui));
+        // Click handlers may replace the current view half way through a frame.
+        // Commit the next complete layout before presenting to the window.
+        if again || previous != self.app.view_id() {
+            if self.app.overlay() && self.app.chrome.snapshot.is_none() {
+                self.app.chrome.snapshot = Some(backdrop(pix));
+            }
+            again = self.ui.render(pix, scale, |ui| self.app.view(ui));
+        }
+        if !self.app.overlay() {
+            self.app.chrome.snapshot = None;
+        }
+        if let Some(op) = self.app.chrome.op.take() {
+            match op {
+                chrome::WindowOp::Min => w.set_minimized(true),
+                chrome::WindowOp::Zoom => w.set_maximized(!w.is_maximized()),
+            }
+        }
         let mut frame = display.surface.buffer_mut()?;
         for (dst, p) in frame.iter_mut().zip(pix.pixels()) {
-            let rgb = u32::from_be_bytes([0, p.red(), p.green(), p.blue()]);
-            *dst = if fade == 0 {
-                rgb
-            } else {
-                motion::fade(rgb, base, fade)
-            };
+            *dst = u32::from_be_bytes([0, p.red(), p.green(), p.blue()]);
         }
         w.pre_present_notify();
         frame.present()?;
@@ -126,12 +149,7 @@ impl Desktop {
         if again {
             w.request_redraw();
         }
-        let timer = self
-            .ui
-            .redraw_after()
-            .into_iter()
-            .chain((fade > 0).then_some(std::time::Duration::from_millis(16)))
-            .min();
+        let timer = self.ui.redraw_after();
         events.set_control_flow(
             timer
                 .map(|d| ControlFlow::WaitUntil(Instant::now() + d))
@@ -144,6 +162,40 @@ impl Desktop {
         let ctrl = self.mods.control_key();
         let cmd = self.mods.super_key();
         let shift = self.mods.shift_key();
+        if app.chrome.splash.is_some() {
+            app.chrome.splash = None;
+            return Ok(());
+        }
+        if app.chrome.inspect.is_some() {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                app.chrome.inspect = None;
+            }
+            return Ok(());
+        }
+        if app.chrome.help.is_some()
+            || app.chrome.welcome
+            || app.chrome.marker.is_some()
+            || app.chrome.secret.is_some()
+        {
+            return match key {
+                Key::Named(NamedKey::Escape) => app.key("\x1b"),
+                Key::Named(NamedKey::Enter) => app.key("\r"),
+                Key::Named(NamedKey::Backspace) => app.key("\x7f"),
+                Key::Character(ch) if (ctrl || cmd) && ch.eq_ignore_ascii_case("v") => app.paste(),
+                _ => {
+                    if let Some(text) = typed {
+                        app.key(text)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+        }
+        if *key == Key::Named(NamedKey::F1) && !app.overlay() && !app.raw() {
+            app.chrome.help = Some(0);
+            return Ok(());
+        }
+
         if let Key::Character(ch) = key
             && (ctrl || cmd)
             && app.confirm.is_none()
@@ -160,8 +212,12 @@ impl Desktop {
                         app.editor.focus("record_query");
                         return Ok(());
                     }
+                    "b" => {
+                        app.cycle_side();
+                        return Ok(());
+                    }
                     "q" => {
-                        app.confirm = Some(Confirm::Quit);
+                        app.request_close();
                         return Ok(());
                     }
                     "n" => {
@@ -278,18 +334,7 @@ impl Desktop {
                 events.exit();
                 return Ok(());
             }
-            WindowEvent::CloseRequested => {
-                if self
-                    .app
-                    .tabs
-                    .iter()
-                    .any(|t| !matches!(t.status, Status::Closed(_)))
-                {
-                    self.app.confirm = Some(Confirm::Quit);
-                } else {
-                    events.exit();
-                }
-            }
+            WindowEvent::CloseRequested => self.app.request_close(),
             WindowEvent::RedrawRequested => return self.frame(events),
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = position.to_logical::<f32>(win.scale_factor());
@@ -307,7 +352,48 @@ impl Desktop {
                 ..
             } => {
                 if state.is_pressed() {
-                    if !self.app.switcher.open
+                    let [x, y] = self.app.editor.mouse;
+                    let size = win.inner_size().to_logical::<f32>(win.scale_factor());
+                    if !self.app.overlay() && x >= 0. && y >= 0. {
+                        use winit::window::ResizeDirection::*;
+                        let edge = match (x < 5., x > size.width - 5., y < 5., y > size.height - 5.)
+                        {
+                            (true, _, true, _) => Some(NorthWest),
+                            (_, true, true, _) => Some(NorthEast),
+                            (true, _, _, true) => Some(SouthWest),
+                            (_, true, _, true) => Some(SouthEast),
+                            (true, _, _, _) => Some(West),
+                            (_, true, _, _) => Some(East),
+                            (_, _, true, _) => Some(North),
+                            (_, _, _, true) => Some(South),
+                            _ => None,
+                        };
+                        if !win.is_maximized()
+                            && let Some(edge) = edge
+                        {
+                            let _ = win.drag_resize_window(edge);
+                            return Ok(());
+                        }
+                        if y < chrome::HEIGHT && x > 229. && x < size.width - 228. {
+                            let now = Instant::now();
+                            let dbl = self.last_click.replace((now, [x, y])).is_some_and(
+                                |(when, [a, b])| {
+                                    now.duration_since(when).as_millis() < 420
+                                        && (x - a).abs() + (y - b).abs() < 7.
+                                },
+                            );
+                            if dbl {
+                                win.set_maximized(!win.is_maximized());
+                                self.last_click = None;
+                            } else {
+                                let _ = win.drag_window();
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if !self.app.overlay()
+                        && !self.app.chrome.welcome
+                        && self.app.chrome.splash.is_none()
                         && self.app.grid.contains(self.app.editor.mouse)
                         && self.app.confirm.is_none()
                     {
@@ -389,8 +475,9 @@ impl Desktop {
     fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let attrs = Window::default_attributes()
             .with_title("LumaTerm")
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(1180, 768))
-            .with_min_inner_size(LogicalSize::new(894, 636));
+            .with_min_inner_size(LogicalSize::new(920, 690));
         let win = Rc::new(events.create_window(attrs)?);
         let ctx = softbuffer::Context::new(win.clone())?;
         let surface = Surface::new(&ctx, win.clone())?;

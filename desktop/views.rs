@@ -10,28 +10,64 @@ use std::time::Duration;
 impl App {
     pub fn view(&mut self, ui: &mut Ui) {
         self.poll();
-        ui.theme = palette(self.config.light);
+        crate::motion::begin(self.config.animations);
+        ui.theme = palette(self.config.palette);
         let t = ui.theme;
-        ui.clear(t.background);
         let b = ui.bounds();
+        ui.clear(t.background);
+        if let Some(start) = self.chrome.splash {
+            self.splash(ui, b, start);
+            return;
+        }
+        if let Some(wall) = &self.chrome.wall {
+            let scale = (b.w / wall.width() as f32).max(b.h / wall.height() as f32);
+            let (w, h) = (wall.width() as f32 * scale, wall.height() as f32 * scale);
+            ui.paint
+                .image_fit(R::new((b.w - w) * 0.5, (b.h - h) * 0.5, w, h), wall);
+        }
         let focus = self.editor.focus;
         self.editor.fields.clear();
-        if let Some(confirm) = self.confirm {
-            self.confirm_view(ui, b, confirm);
-        } else if self.switcher.open {
-            self.draw_switcher(ui, b);
+        if self.overlay() {
+            if let Some(bg) = &self.chrome.snapshot {
+                ui.paint.background(bg);
+            }
+            if let Some(confirm) = self.confirm {
+                self.confirm_view(ui, b, confirm);
+            } else if self.chrome.inspect.is_some() {
+                self.inspect_line(ui, b);
+            } else if let Some(i) = self.chrome.help {
+                self.help(ui, b, i);
+            } else if self.chrome.secret.is_some() {
+                self.lane_prompt(ui, b);
+            } else if self.chrome.marker.is_some() {
+                self.marker_editor(ui, b);
+            } else {
+                self.draw_switcher(ui, b);
+            }
         } else {
-            let width = if b.w >= 1080. { 230. } else { 194. };
-            self.sidebar(ui, R::new(0., 0., width, b.h));
-            let main = R::new(width, 0., b.w - width, b.h);
-            let page = main.inset(if b.w >= 1080. { 32. } else { 22. });
-            match self.page {
-                Page::Home => self.home_view(ui, page),
-                Page::Form => self.connection_view(ui, page),
-                Page::Session => self.workspace(ui, main),
-                Page::Recordings => self.recordings(ui, page),
-                Page::Settings => self.settings(ui, page),
-                _ => self.library(ui, page),
+            self.bar(ui, b);
+            let width = self.side_width(b);
+            if self.chrome.welcome {
+                self.welcome(ui, b);
+            } else {
+                let y = crate::chrome::HEIGHT;
+                if width > 0. {
+                    self.sidebar(ui, R::new(0., y, width, b.h - y));
+                }
+                let main = R::new(width, y, b.w - width, b.h - y);
+                let page = main.inset(if b.w >= 1080. && b.h >= 700. {
+                    28.
+                } else {
+                    20.
+                });
+                match self.page {
+                    Page::Home => self.home_view(ui, page),
+                    Page::Form => self.connection_view(ui, page),
+                    Page::Session => self.workspace(ui, main),
+                    Page::Recordings => self.recordings(ui, page),
+                    Page::Settings => self.settings(ui, page),
+                    _ => self.library(ui, page),
+                }
             }
             if !self.switcher.open
                 && focus == self.editor.focus
@@ -64,35 +100,15 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui, r: R) {
         let t = ui.theme;
         fill(ui, r, 0., t.surface);
-        rule(ui, R::new(r.right() - 1., 0., 1., r.h));
-        fill(ui, R::new(20., 23., 34., 34.), 10., t.accent);
-        icon(
-            &mut ui.paint,
-            "logo",
-            37.,
-            40.,
-            if self.config.light {
-                0xffffff
-            } else {
-                0x192636
-            },
-        );
-        bold(
-            ui,
-            R::new(65., 17., r.w - 70., 46.),
-            "LumaTerm",
-            19.5,
-            t.text,
-        );
+        rule(ui, R::new(r.right() - 1., r.y, 1., r.h));
+        let compact = r.w < 90.;
         let nav = [
             (Page::Home, "连接管理", "host"),
-            (Page::Commands, "快捷命令", "bolt"),
-            (Page::History, "命令历史", "history"),
-            (Page::Staging, "暂存区", "archive"),
+            (Page::Commands, "命令管理", "bolt"),
             (Page::Recordings, "终端归档", "folder"),
             (Page::Settings, "偏好设置", "settings"),
         ];
-        let list = R::new(12., 340., r.w - 24., r.h - 472.);
+        let list = R::new(9., r.y + 199., r.w - 18., r.h - 316.);
         let count = (list.h / 51.) as usize;
         if self.reveal_tab || count != self.sidebar_capacity {
             self.reveal_tab = false;
@@ -100,77 +116,83 @@ impl App {
             crate::switcher::reveal(&mut self.tab_scroll, self.active, count);
         }
         self.tab_scroll = self.tab_scroll.min(self.tabs.len().saturating_sub(count));
-        let selected = nav.iter().position(|(page, _, _)| {
-            self.page == *page || *page == Page::Home && self.page == Page::Form
-        });
-        let target = match selected {
-            Some(5) => r.h - 58.,
-            Some(i) => 77. + i as f32 * 40.,
-            None => 340. + (self.active as f32 - self.tab_scroll as f32) * 51. + 4.,
+        let selected = match self.page {
+            Page::Home | Page::Form => 0,
+            Page::Recordings => 2,
+            Page::Settings => 3,
+            Page::Session => 4,
+            _ => 1,
         };
-        let duration = if self.config.animations {
-            Duration::from_millis(150)
+        let y = |i: usize| {
+            if i == 3 {
+                r.bottom() - 54.
+            } else {
+                r.y + 14. + i as f32 * 43.
+            }
+        };
+        let target = if selected == 4 {
+            list.y + (self.active as f32 - self.tab_scroll as f32) * 51. + 4.
         } else {
-            Duration::ZERO
+            y(selected)
         };
-        let indicator = ui.animate(target, duration);
-        if selected.is_some() || (target >= 340. && target < r.h - 128.) {
-            fill(ui, R::new(3., indicator + 10., 3., 19.), 1.5, t.accent);
+        let indicator = ui.animate(
+            target,
+            if self.config.animations {
+                Duration::from_millis(150)
+            } else {
+                Duration::ZERO
+            },
+        );
+        if selected != 4 || (list.y..list.bottom()).contains(&target) {
+            fill(ui, R::new(2., indicator + 9., 3., 21.), 1.5, t.accent);
         }
         for (i, (page, label, logo)) in nav.into_iter().enumerate() {
-            let area = R::new(
-                12.,
-                if i == 5 {
-                    r.h - 58.
-                } else {
-                    77. + i as f32 * 40.
-                },
-                r.w - 24.,
-                39.,
+            let area = R::new(9., y(i), r.w - 18., 39.);
+            let mut state = (false, false);
+            let go = ui.clickable(area, |_, h, d| state = (h, d));
+            let (hover, _) = crate::motion::control(ui, area, state);
+            let active = selected == i;
+            fill(
+                ui,
+                area,
+                8.,
+                mix(
+                    t.surface,
+                    t.accent,
+                    if active { 0.14 } else { hover * 0.075 },
+                ),
             );
-            let selected = self.page == page || page == Page::Home && self.page == Page::Form;
-            if ui.clickable(area, |p, h, _| {
-                if selected || h {
-                    p.rounded(
-                        area,
-                        8.,
-                        if selected {
-                            mix(t.surface, t.accent, 0.11)
-                        } else {
-                            t.soft
-                        },
-                    );
-                }
-                let c = if selected {
-                    t.accent
-                } else if h {
-                    t.text
-                } else {
-                    t.muted
-                };
-                icon(p, logo, area.x + 22., area.cy(), c);
-                p.text(
+            let c = if active {
+                t.accent
+            } else {
+                mix(t.muted, t.text, hover)
+            };
+            icon(&mut ui.paint, logo, area.x + 22., area.cy(), c);
+            if !compact {
+                text(
+                    ui,
                     R::new(area.x + 44., area.y, area.w - 45., area.h),
                     label,
-                    Text::new(14., if selected { c } else { t.text }),
+                    14.,
+                    if active { t.accent } else { t.text },
                 );
-            }) {
+            }
+            if go {
                 self.page(page);
                 if page == Page::Recordings {
                     self.archive.list();
                 }
             }
         }
-        rule(ui, R::new(20., 290., r.w - 40., 1.));
-        sub(
-            ui,
-            R::new(23., 302., r.w - 60., 30.),
-            &format!("会话   {}", self.tabs.len()),
-        );
-        if icon_btn(ui, R::new(r.w - 84., 301., 30., 30.), "search") {
-            self.show_switcher();
+        rule(ui, R::new(14., r.y + 151., r.w - 28., 1.));
+        if !compact {
+            sub(
+                ui,
+                R::new(23., r.y + 159., r.w - 60., 30.),
+                &format!("会话   {}", self.tabs.len()),
+            );
         }
-        if icon_btn(ui, R::new(r.w - 49., 301., 30., 30.), "plus") {
+        if icon_btn(ui, R::new(r.w - 46., r.y + 159., 30., 30.), "plus") {
             self.form(Profile::default(), None);
         }
         scroll(
@@ -190,6 +212,17 @@ impl App {
                 list.w,
                 48.,
             );
+            if compact {
+                if button(
+                    ui,
+                    R::new(a.x, a.y, a.w, 41.),
+                    &(i + 1).to_string(),
+                    if active { 4 } else { 2 },
+                ) {
+                    self.switch_to(i);
+                }
+                continue;
+            }
             let c = match tab.status {
                 Status::Live => t.accent,
                 Status::Closed(_) => ink(t, RED),
@@ -234,7 +267,7 @@ impl App {
                 );
             });
             if icon_btn(ui, R::new(a.right() - 30., a.y + 10., 26., 28.), "close") {
-                if matches!(tab.status, Status::Closed(_)) {
+                if !tab.any_live() {
                     self.close(i);
                     break;
                 } else {
@@ -245,10 +278,16 @@ impl App {
                 self.switch_to(i);
             }
         }
-        if self.tabs.is_empty() {
-            sub(ui, R::new(24., 340., r.w - 35., 28.), "暂无打开的会话");
+        if !compact && self.tabs.is_empty() {
+            sub(ui, R::new(24., list.y, r.w - 35., 28.), "暂无打开的会话");
         }
-        let local = R::new(16., r.h - 116., r.w - 32., 39.);
+        if compact {
+            if icon_btn(ui, R::new(10., r.bottom() - 107., 42., 40.), "terminal") {
+                self.local();
+            }
+            return;
+        }
+        let local = R::new(16., r.bottom() - 110., r.w - 32., 39.);
         if ui.clickable(local, |p, h, _| {
             p.rounded(
                 local,
@@ -265,7 +304,7 @@ impl App {
         }) {
             self.local();
         }
-        rule(ui, R::new(20., r.h - 68., r.w - 40., 1.));
+        rule(ui, R::new(20., r.bottom() - 62., r.w - 40., 1.));
     }
     fn home_view(&mut self, ui: &mut Ui, r: R) {
         let t = ui.theme;
@@ -288,7 +327,11 @@ impl App {
         ];
         for (i, (label, desc, logo, color, protocol)) in cards.into_iter().enumerate() {
             let a = R::new(r.x + i as f32 * (w + 14.), r.y + 90., w, 90.);
-            let c = ink(t, color);
+            let c = if self.config.palette == 1 {
+                ink(t, color)
+            } else {
+                [t.accent, ink(t, 0x9bb8ac), ink(t, GOLD)][i]
+            };
             if ui.clickable(a, |p, h, _| {
                 p.rounded(a, 12., if h { c } else { t.border });
                 p.rounded(a.inset(1.), 11., t.surface);
@@ -673,13 +716,21 @@ impl App {
         let a = R::new(b.cx() - 246., b.cy() - 100., 492., 200.);
         panel(ui, a);
         let (label, msg) = match action {
-            Confirm::Disconnect(_) => ("断开连接", "将保留当前终端画面和日志，可以稍后重新连接。"),
+            Confirm::CloseLane => ("关闭终端", "当前终端的任务会中止，其他终端和会话日志保留。"),
+            Confirm::Clean(true) => (
+                "清理全部",
+                "永久删除本窗口未在记录的归档和外部打开生成的副本。",
+            ),
+            Confirm::Clean(false) => (
+                "清理旧记录",
+                "永久删除 30 天前开始且本窗口未在记录的归档及副本。",
+            ),
             Confirm::RemoveArchive(_) => {
                 ("删除归档", "将永久删除这次会话的全部归档文本和原始输出。")
             }
             Confirm::Close(_) => ("关闭会话", "正在运行的命令和传输将中止。"),
             Confirm::Delete(_) => ("删除连接", "将移除连接和记住的密码，已打开的会话不受影响。"),
-            Confirm::Quit => ("退出 LumaTerm", "所有会话将断开，未完成的操作会中止。"),
+            Confirm::Quit => ("退出应用", "最小化可保留会话。退出将中止正在运行的任务。"),
             Confirm::Clear => ("清空记录", "此操作无法撤销。已固定的历史命令会保留。"),
             Confirm::Forget => ("清除密码", "从系统钥匙串移除记住的密码。"),
             Confirm::ForgetKey(_) => ("忘记指纹", "下次连接必须重新核对服务器指纹。"),
@@ -693,6 +744,12 @@ impl App {
             14.,
             t.muted,
         );
+        if action == Confirm::Quit
+            && primary(ui, R::new(a.x + 26., a.bottom() - 65., 105., 38.), "最小化")
+        {
+            self.confirm = None;
+            self.chrome.op = Some(crate::chrome::WindowOp::Min);
+        }
         if btn(
             ui,
             R::new(a.right() - 228., a.bottom() - 65., 84., 38.),

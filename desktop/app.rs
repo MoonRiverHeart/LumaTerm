@@ -22,7 +22,8 @@ pub enum Page {
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Confirm {
     Close(usize),
-    Disconnect(usize),
+    CloseLane,
+    Clean(bool),
     Delete(usize),
     Clear,
     Quit,
@@ -40,6 +41,7 @@ pub struct Form {
     pub reconnect: Option<usize>,
 }
 pub struct App {
+    pub chrome: crate::chrome::Chrome,
     pub switcher: crate::switcher::Switcher,
     pub sidebar_capacity: usize,
     pub reveal_tab: bool,
@@ -80,6 +82,7 @@ pub struct App {
 impl App {
     pub fn new(config: Config, path: Option<PathBuf>, wake: Option<EventLoopProxy<()>>) -> Self {
         Self {
+            chrome: Default::default(),
             switcher: Default::default(),
             sidebar_capacity: 0,
             reveal_tab: false,
@@ -167,16 +170,17 @@ impl App {
             if let Some(msg) = update {
                 self.toast = Some((msg, Instant::now()));
             }
-            if let Some(exit) = tab.parser.callbacks_mut().exit.take()
-                && let Some((time, at)) = tab.running.take()
-                && let Some(entry) =
-                    self.config.history.iter_mut().find(|e| {
-                        e.time == time && e.host == tab.profile.name && e.exit_code.is_none()
+            for term in tab.others.iter_mut().chain([&mut tab.current]) {
+                if let Some(exit) = term.parser.callbacks_mut().exit.take()
+                    && let Some((time, at)) = term.running.take()
+                    && let Some(entry) = self.config.history.iter_mut().find(|e| {
+                        e.time == time && e.host == term.profile.name && e.exit_code.is_none()
                     })
-            {
-                entry.exit_code = Some(exit);
-                entry.duration = format!("{:.2}s", at.elapsed().as_secs_f64());
-                self.dirty = true;
+                {
+                    entry.exit_code = Some(exit);
+                    entry.duration = format!("{:.2}s", at.elapsed().as_secs_f64());
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -188,6 +192,7 @@ impl App {
             t.log.hover.clear();
             t.log.peek = None;
         }
+        self.chrome.levels = false;
         self.reveal_tab = page == Page::Session;
         self.page = page;
         self.editor.focus("");
@@ -285,7 +290,7 @@ impl App {
     }
     pub fn open(&mut self, p: Profile, secret: Secret, replace: Option<usize>) {
         self.remember_draft();
-        let mut tab = Tab::new(p);
+        let mut tab = Tab::with_history(p, self.config.long_scrollback);
         if let Some(i) = replace
             && self.tabs[i].profile.name == tab.profile.name
         {
@@ -307,7 +312,11 @@ impl App {
             tab.log.recording = self.archive.record(&tab.title, tab.profile.protocol);
         }
         if let Some(i) = replace {
-            tab.log = std::mem::take(&mut self.tabs[i].log);
+            let previous = &mut self.tabs[i];
+            tab.current.lane = previous.current.lane;
+            tab.others = std::mem::take(&mut previous.others);
+            tab.next_lane = previous.next_lane;
+            tab.log = std::mem::take(&mut previous.log);
             tab.log.command("重新连接");
             self.tabs[i] = tab;
             self.active = i;
@@ -367,9 +376,17 @@ impl App {
                 self.archive.remove(id);
             }
             Confirm::Close(i) => self.close(i),
-            Confirm::Disconnect(i) => {
-                self.tabs[i].disconnect();
-                self.set_mode(Mode::Screen);
+            Confirm::CloseLane => {
+                self.tabs[self.active].close_lane();
+                self.editor.focus("");
+            }
+            Confirm::Clean(all) => {
+                let keep = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.log.recording.as_ref().map(|r| r.id))
+                    .collect();
+                self.archive.clean(keep, all);
             }
             Confirm::Delete(i) => {
                 let p = &self.config.connections[i];
@@ -415,6 +432,7 @@ impl App {
                     // Output recording is a local privacy choice; importing an
                     // unrelated workspace must not silently turn it on or off.
                     next.record_output = self.config.record_output;
+                    next.wallpaper = self.config.wallpaper.clone();
                     self.config = next;
                     self.key_port = self.config.default_port.to_string();
                     self.timeout = self.config.ai_timeout.to_string();
@@ -479,6 +497,7 @@ impl App {
         tab.log.hover.clear();
         tab.log.peek = None;
         tab.mode = mode;
+        tab.log.expanded = false;
         self.editor.focus("");
         self.preview = None;
         self.grid = R::default();
@@ -492,9 +511,9 @@ impl App {
             tab.files.panes[0].path = config::home();
             tab.files.panes[1].path = remote;
             for i in 0..2 {
-                let _ = tab.request(crate::files::Request::List(
+                let _ = tab.current.request(crate::files::Request::List(
                     i == 1,
-                    tab.files.panes[i].path.clone(),
+                    tab.current.files.panes[i].path.clone(),
                 ));
             }
         }
@@ -515,10 +534,11 @@ impl App {
             let tab = &mut self.tabs[self.active];
             ensure!(!s.contains(['\x1b', '\0']), "已拦截包含控制序列的粘贴");
             if tab.parser.screen().bracketed_paste() {
-                tab.write(tab.encode(&format!("\x1b[200~{s}\x1b[201~")))?;
+                tab.current
+                    .write(tab.current.encode(&format!("\x1b[200~{s}\x1b[201~")))?;
             } else {
                 ensure!(!s.contains(['\r', '\n']), "当前终端不支持安全的多行粘贴");
-                tab.write(tab.encode(&s))?;
+                tab.current.write(tab.current.encode(&s))?;
             }
         } else {
             self.key(&s.replace(['\r', '\n', '\t'], " "))?;
@@ -527,7 +547,9 @@ impl App {
     }
     pub fn raw(&self) -> bool {
         self.page == Page::Session
-            && self.confirm.is_none()
+            && !self.overlay()
+            && !self.chrome.welcome
+            && self.chrome.splash.is_none()
             && !self.switcher.open
             && self.editor.focus.is_empty()
             && self.tabs[self.active].mode == Mode::Screen
@@ -540,8 +562,61 @@ impl App {
             }
             return Ok(());
         }
+        if self.chrome.inspect.is_some() {
+            return Ok(());
+        }
+        if self.chrome.splash.take().is_some() {
+            return Ok(());
+        }
+        if self.chrome.welcome {
+            if matches!(key, "\r" | "\x1b") {
+                self.config.guided = true;
+                self.chrome.welcome = false;
+                self.save();
+            }
+            return Ok(());
+        }
+        if self.chrome.help.is_some() {
+            if key == "\x1b" {
+                self.chrome.help = None;
+            }
+            return Ok(());
+        }
+        if self.chrome.secret.is_some() {
+            match key {
+                "\x1b" => {
+                    self.chrome.secret = None;
+                    self.editor.focus("");
+                }
+                "\r" => {
+                    let s = self.chrome.secret.take().unwrap();
+                    self.add_lane(s);
+                }
+                _ => self.editor.edit(self.chrome.secret.as_mut().unwrap(), key),
+            }
+            return Ok(());
+        }
+        if self.chrome.marker.is_some() {
+            match key {
+                "\x1b" => {
+                    self.chrome.marker = None;
+                    self.editor.focus("");
+                }
+                "\r" => self.save_marker(false),
+                _ => self
+                    .editor
+                    .edit(&mut self.chrome.marker.as_mut().unwrap().2, key),
+            }
+            return Ok(());
+        }
         if self.switcher.open {
             self.switch_key(key);
+            return Ok(());
+        }
+        if self.page == Page::Session && self.tabs[self.active].log.expanded {
+            if key == "\x1b" {
+                self.tabs[self.active].log.expanded = false;
+            }
             return Ok(());
         }
         if self.raw() {
@@ -616,7 +691,9 @@ impl App {
                     Some(tab.suggest.map_or(0, |i| (i + 1).min(items.len() - 1)))
                 };
                 if let Some(index) = next {
-                    tab.draft_backup.get_or_insert_with(|| tab.draft.clone());
+                    tab.current
+                        .draft_backup
+                        .get_or_insert_with(|| tab.current.draft.clone());
                     tab.draft = items[index].clone();
                 } else if let Some(old) = tab.draft_backup.take() {
                     tab.draft = old;
@@ -636,7 +713,7 @@ impl App {
         }
         if key == "\r" {
             match (self.page, id) {
-                (Page::Recordings, "record_query") => {
+                (Page::Recordings, "record_query" | "from_time" | "to_time") => {
                     self.archive.query.start = None;
                     self.archive.reload();
                 }
@@ -660,6 +737,8 @@ impl App {
             "group" => &mut p.group,
             "remote" => &mut p.remote_path,
             "record_query" => &mut self.archive.search,
+            "from_time" => &mut self.archive.from,
+            "to_time" => &mut self.archive.to,
             "query" => {
                 self.scroll = 0;
                 &mut self.query
@@ -713,6 +792,7 @@ impl App {
             lines.iter().all(|(id, _)| log.contains(*id)),
             "日志已滚出缓冲，请重新选择"
         );
+        self.config.plain_text = false;
         log.ai = Some(crate::ai::start(
             self.config.dsh.clone(),
             self.config.ai_timeout,
@@ -742,7 +822,7 @@ mod tests {
         let mut ui = Context::default();
         let mut image = Pixmap::new(1180, 768).unwrap();
         ui.render(&mut image, 1., |ui| app.view(ui));
-        for e in [Event::Move(390., 157.), Event::Down, Event::Up] {
+        for e in [Event::Move(390., 196.), Event::Down, Event::Up] {
             ui.event(e);
         }
         for _ in 0..2 {

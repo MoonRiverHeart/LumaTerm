@@ -69,7 +69,7 @@ impl Search {
         }
         let start = rows.partition_point(|r| r.id <= self.scanned);
         for row in rows.iter().skip(start) {
-            if (self.filter == 0 || (!row.heading && self.filter == row.level + 1))
+            if (self.filter == 0 || (!row.heading && self.filter & (1 << row.level) != 0))
                 && pattern.as_ref().is_none_or(|re| re.is_match(&row.text))
             {
                 self.hits.push_back(row.id);
@@ -132,7 +132,7 @@ impl Journal {
                 .enumerate()
                 .filter(|(_, r)| {
                     units.contains(&r.unit)
-                        && (r.heading || self.filter == 0 || r.level + 1 == self.filter)
+                        && (r.heading || self.filter == 0 || self.filter & (1 << r.level) != 0)
                 })
                 .map(|(i, _)| i)
                 .collect()

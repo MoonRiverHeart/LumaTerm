@@ -25,6 +25,10 @@ pub type Id = i64;
 pub struct Query {
     pub session: Option<Id>,
     pub text: String,
+    pub levels: usize,
+    pub regex: bool,
+    pub from: String,
+    pub to: String,
     pub headings: bool,
     pub cursor: Option<Id>,
     pub start: Option<Id>,
@@ -35,6 +39,7 @@ pub struct Item {
     pub title: String,
     pub tag: String,
     pub heading: bool,
+    pub kind: crate::rich::Kind,
 }
 #[derive(Default)]
 pub struct Batch {
@@ -46,9 +51,20 @@ enum Action {
     Add(Id, String, String, String),
     Write(Id, Batch),
     Read(u64, Query),
-    Export(Id, PathBuf, bool),
+    Export(Id, PathBuf, Destination, Option<Query>),
+    Mark(Id, u64, usize, String),
+    Clean(Vec<Id>, bool),
     Remove(Id),
     Stop,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Destination {
+    Text,
+    Raw,
+    Filtered,
+    Folder,
+    Default,
+    Code,
 }
 enum Response {
     Page(u64, Result<Vec<Item>>),
@@ -59,8 +75,29 @@ pub struct Recording {
     pub id: Id,
     sender: SyncSender<Action>,
     pub batch: Batch,
+    tails: std::collections::BTreeMap<u32, String>,
 }
 impl Recording {
+    pub fn tail(&mut self, lane: u32, text: String) {
+        self.tails.insert(lane, text);
+        self.batch.tail = self
+            .tails
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(&n, s)| {
+                if n == 1 {
+                    s.clone()
+                } else {
+                    format!("[T{n}] {s}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    pub fn mark(&mut self, line: u64, flag: usize, note: String) {
+        self.flush();
+        let _ = self.sender.send(Action::Mark(self.id, line, flag, note));
+    }
     pub fn flush(&mut self) {
         if self.batch.raw.is_empty() && self.batch.rows.is_empty() {
             return;
@@ -84,6 +121,11 @@ pub struct Archive {
     pub error: Option<String>,
     pub busy: bool,
     pub search: String,
+    pub from: String,
+    pub to: String,
+    pub path: PathBuf,
+    pub expanded: bool,
+    pub pattern: Option<regex::Regex>,
     pub next: Option<Id>,
     pub trail: Vec<Id>,
     pub detail: Option<usize>,
@@ -120,6 +162,7 @@ fn init(path: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
         PRAGMA synchronous=NORMAL;
+        PRAGMA cache_size=-512;
         CREATE TABLE IF NOT EXISTS sessions(
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL,
             started TEXT NOT NULL, tail TEXT NOT NULL DEFAULT '', lines INTEGER NOT NULL DEFAULT 0);
@@ -132,20 +175,47 @@ fn init(path: &Path) -> Result<Connection> {
             id INTEGER PRIMARY KEY, session INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
             bytes BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS session_chunks ON stream(session,id);")?;
+    let mut db = db;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    for (name, kind) in [
+        ("seq", "INTEGER"),
+        ("lane", "INTEGER"),
+        ("flag", "INTEGER"),
+        ("note", "TEXT"),
+        ("syntax", "TEXT"),
+    ] {
+        if !tx.column_exists(None, "output", name)? {
+            tx.execute_batch(&format!("ALTER TABLE output ADD COLUMN {name} {kind}"))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS command_seq ON output(session,seq) WHERE heading=1",
+    )?;
+    tx.commit()?;
     Ok(db)
 }
 fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
     let tx = db.transaction()?;
-    let mut insert =
-        tx.prepare_cached("INSERT INTO output(session,time,heading,level,text) VALUES(?,?,?,?,?)")?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO output(session,time,heading,level,text,seq,lane,syntax) VALUES(?,?,?,?,?,?,?,?)",
+    )?;
     let count = batch.rows.len() as i64;
     for line in batch.rows {
         insert.execute(params![
             id,
-            line.time,
+            format!("{} {}", line.day, line.time),
             line.heading,
             line.level as i64,
-            line.text
+            line.text,
+            line.id as i64,
+            line.lane,
+            match line.kind {
+                crate::rich::Kind::Code => Some("code"),
+                crate::rich::Kind::Add => Some("add"),
+                crate::rich::Kind::Remove => Some("remove"),
+                _ => None,
+            }
         ])?;
     }
     drop(insert);
@@ -168,13 +238,54 @@ fn reader(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?)
 }
+// Compile the expression once per cursor, on its own read connection.
+// Legacy rows only stored HH:MM:SS, so use the session date for those.
+fn install(db: &Connection, q: &Query) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let time = crate::filters::Range::new(&q.from, &q.to)?;
+    let regex = crate::filters::pattern(&q.text, q.regex)?;
+    db.create_scalar_function(
+        "matches_text",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            Ok(regex
+                .as_ref()
+                .is_none_or(|re| ctx.get_raw(0).as_str().is_ok_and(|v| re.is_match(v))))
+        },
+    )?;
+    db.create_scalar_function(
+        "in_range",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| Ok(ctx.get_raw(0).as_str().is_ok_and(|v| time.accepts(v))),
+    )?;
+    Ok(())
+}
+fn predicate(q: &Query) -> String {
+    let mut filter = String::new();
+    if q.headings {
+        filter += " AND heading=1";
+    }
+    if q.levels != 0 {
+        filter += &format!(" AND heading=0 AND ({} & (1 << level)) != 0", q.levels);
+    }
+    if !q.from.is_empty() || !q.to.is_empty() {
+        filter += " AND in_range(CASE WHEN length(time)=8 THEN (SELECT substr(started,1,10) FROM sessions WHERE id=?1)||' '||time ELSE time END)";
+    }
+    if !q.text.is_empty() {
+        filter += " AND (matches_text(text) OR (note IS NOT NULL AND matches_text(note)))";
+    }
+    filter
+}
 fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
+    install(db, q)?;
     let limit = PAGE as i64 + 1;
     let mut items = Vec::new();
     if let Some(id) = q.session {
         let forward = q.start.is_some();
         let direction = if forward { "ASC" } else { "DESC" };
-        let filter = if q.headings { "AND heading=1" } else { "" };
+        let filter = predicate(q);
         // Seek to the extra row of the previous result. New writes cannot
         // shift a later page, and large page numbers cost no extra scans.
         let (low, high) = if forward {
@@ -183,26 +294,54 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
             (0, q.cursor.unwrap_or(Id::MAX))
         };
         let sql = format!(
-            "SELECT id,time,text,heading,level FROM output
+            "SELECT id,time,text,heading,level,lane,flag,note,syntax FROM output
             WHERE session=?1 AND id BETWEEN ?2 AND ?3 {filter}
-            AND (?4='' OR instr(lower(text),lower(?4))>0) ORDER BY id {direction} LIMIT ?5"
+            ORDER BY id {direction} LIMIT ?4"
         );
         let mut stmt = db.prepare(&sql)?;
-        let mut rows = stmt.query(params![id, low, high, q.text, limit])?;
+        let mut rows = stmt.query(params![id, low, high, limit])?;
         while let Some(row) = rows.next()? {
             let heading = row.get::<_, bool>(3)?;
             let level = row.get::<_, i64>(4)? as usize;
+            let time: String = row.get(1)?;
+            let mut title: String = row.get(2)?;
+            use crate::rich::Kind;
+            let kind = match row.get::<_, Option<String>>(8)?.as_deref() {
+                Some("code") => Kind::Code,
+                Some("add") => Kind::Add,
+                Some("remove") => Kind::Remove,
+                _ => crate::rich::detect(&title),
+            };
+            if let Some(flag) = row.get::<_, Option<u32>>(6)?
+                && flag != 0
+            {
+                title = format!(
+                    "{} {}  ·  {title}",
+                    crate::timeline::symbol(flag as usize),
+                    row.get::<_, String>(7)?
+                );
+            }
+            let lane = row.get::<_, Option<u32>>(5)?.unwrap_or(1);
+            let label = if heading {
+                "命令"
+            } else {
+                crate::terminal::LEVELS.get(level).unwrap_or(&"INFO")
+            };
             items.push(Item {
+                kind,
                 id: row.get(0)?,
-                time: row.get(1)?,
-                title: row.get(2)?,
+                time: time
+                    .get(5..)
+                    .filter(|_| time.len() == 19)
+                    .unwrap_or(&time)
+                    .into(),
+                title,
                 heading,
-                tag: if heading {
-                    "命令"
+                tag: if lane > 1 {
+                    format!("T{lane} {label}")
                 } else {
-                    crate::terminal::LEVELS.get(level).unwrap_or(&"INFO")
-                }
-                .to_string(),
+                    label.to_string()
+                },
             });
         }
         // Newest-first SQL lets a fresh view seek directly to the last page.
@@ -210,16 +349,21 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
         if !forward {
             let n = items.len().min(PAGE);
             items[..n].reverse();
-            if q.cursor.is_none() && !q.headings {
+            if q.cursor.is_none() && !q.headings && q.from.is_empty() && q.to.is_empty() {
                 let tail = db.query_row("SELECT tail FROM sessions WHERE id=?", [id], |row| {
                     row.get::<_, String>(0)
                 })?;
-                if !tail.is_empty() && tail.to_lowercase().contains(&q.text.to_lowercase()) {
+                if !tail.is_empty()
+                    && (q.levels == 0 || q.levels & (1 << crate::terminal::level(&tail)) != 0)
+                    && crate::filters::pattern(&q.text, q.regex)?
+                        .is_none_or(|re| re.is_match(&tail))
+                {
                     items.insert(
                         n,
                         Item {
                             id: 0,
                             time: String::new(),
+                            kind: crate::rich::detect(&tail),
                             title: tail,
                             tag: "末行".into(),
                             heading: false,
@@ -231,23 +375,30 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
     } else {
         let mut stmt = db.prepare(
             "SELECT id,started,name,protocol,lines FROM sessions
-            WHERE id<=?3 AND (?1='' OR instr(lower(name||' '||protocol||' '||started),lower(?1))>0)
-            ORDER BY id DESC LIMIT ?2",
+            WHERE id<=?2 AND matches_text(name||' '||protocol||' '||started) AND in_range(started)
+            ORDER BY id DESC LIMIT ?1",
         )?;
-        let mut rows = stmt.query(params![q.text, limit, q.cursor.unwrap_or(Id::MAX)])?;
+        let mut rows = stmt.query(params![limit, q.cursor.unwrap_or(Id::MAX)])?;
         while let Some(r) = rows.next()? {
             items.push(Item {
                 id: r.get(0)?,
                 time: r.get(1)?,
                 title: r.get(2)?,
                 heading: false,
+                kind: crate::rich::Kind::Plain,
                 tag: format!("{}  ·  {} 行", r.get::<_, String>(3)?, r.get::<_, i64>(4)?),
             });
         }
     }
     Ok(items)
 }
-fn export(db: &Connection, id: Id, path: &Path, raw: bool) -> Result<()> {
+fn export(db: &Connection, id: Id, path: &Path, raw: bool, filter: Option<&Query>) -> Result<()> {
+    let mut sql = String::from("SELECT text FROM output WHERE session=?1");
+    if let Some(q) = filter {
+        install(db, q)?;
+        sql += &predicate(q);
+    }
+    sql += " ORDER BY id";
     let tx = db.unchecked_transaction()?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无效导出路径")?)?;
     {
@@ -255,7 +406,7 @@ fn export(db: &Connection, id: Id, path: &Path, raw: bool) -> Result<()> {
         let sql = if raw {
             "SELECT bytes FROM stream WHERE session=? ORDER BY id"
         } else {
-            "SELECT text FROM output WHERE session=? ORDER BY id"
+            &sql
         };
         let mut stmt = tx.prepare(sql)?;
         let mut rows = stmt.query([id])?;
@@ -269,7 +420,20 @@ fn export(db: &Connection, id: Id, path: &Path, raw: bool) -> Result<()> {
         if !raw {
             let tail: String =
                 tx.query_row("SELECT tail FROM sessions WHERE id=?", [id], |r| r.get(0))?;
-            writer.write_all(tail.as_bytes())?;
+            let include = match filter {
+                None => true,
+                Some(q) => {
+                    !q.headings
+                        && q.from.is_empty()
+                        && q.to.is_empty()
+                        && (q.levels == 0 || q.levels & (1 << crate::terminal::level(&tail)) != 0)
+                        && crate::filters::pattern(&q.text, q.regex)?
+                            .is_none_or(|re| re.is_match(&tail))
+                }
+            };
+            if include {
+                writer.write_all(tail.as_bytes())?;
+            }
         }
         writer.flush()?;
     }
@@ -298,7 +462,8 @@ impl Archive {
         };
         let generation = Arc::new(AtomicU64::new(0));
         let latest = generation.clone();
-        let handle = thread::spawn(move || {
+        let location = path.clone();
+        let writer = move || {
             for action in actions {
                 let result = match action {
                     Action::Stop => break,
@@ -310,10 +475,17 @@ impl Archive {
                         .map(|_| ())
                         .map_err(Into::into),
                     Action::Write(id, batch) => store(&mut db, id, batch),
-                    Action::Remove(id) => db
-                        .execute("DELETE FROM sessions WHERE id=?", [id])
-                        .map(|_| ())
-                        .map_err(Into::into),
+                    Action::Mark(id, seq, flag, note) => {
+                        db.execute(
+                            "UPDATE output SET flag=?,note=? WHERE session=? AND seq=? AND heading=1",
+                            params![flag as i64, note, id, seq as i64],
+                        ).map(|_| ()).map_err(Into::into)
+                    }
+                    Action::Remove(id) => prune(&mut db, &path, Some(id), &[], true).map(|_| ()),
+                    Action::Clean(keep, all) => {
+                        prune(&mut db, &path, None, &keep, all)
+                            .map(|n| send(Response::Message(format!("已清理 {n} 份归档"))))
+                    }
                     Action::Read(g, q) => {
                         if latest.load(Ordering::Relaxed) != g {
                             continue;
@@ -335,18 +507,27 @@ impl Archive {
                         });
                         Ok(())
                     }
-                    Action::Export(id, to, raw) => {
+                    Action::Export(id, to, dest, filter) => {
                         let send = send.clone();
                         let path = path.clone();
-                        if to == path {
+                        if to == path
+                            || to == path.with_extension("sqlite3-wal")
+                            || to == path.with_extension("sqlite3-shm")
+                        {
                             send(Response::Message("请选择其他位置".into()));
                             continue;
                         }
                         thread::spawn(move || {
-                            let result = reader(&path).and_then(|db| export(&db, id, &to, raw));
+                            let result = (|| -> Result<()> {
+                                if matches!(dest, Destination::Default | Destination::Code | Destination::Folder) {
+                                    fs::create_dir_all(to.parent().context("无效路径")?)?;
+                                }
+                                export(&reader(&path)?, id, &to, dest == Destination::Raw, filter.as_ref())?;
+                                open_file(&to, dest)
+                            })();
                             send(Response::Message(result.map_or_else(
                                 |e| format!("导出失败 · {e}"),
-                                |_| "已导出完整会话".into(),
+                                |_| "已生成文件".into(),
                             )));
                         });
                         Ok(())
@@ -356,9 +537,11 @@ impl Archive {
                     send(Response::Error(format!("归档写入失败 · {e}")));
                 }
             }
-        });
+        };
+        let handle = thread::spawn(writer);
         Self {
             generation,
+            path: location,
             worker: Some(Worker {
                 tx,
                 rx,
@@ -383,6 +566,7 @@ impl Archive {
             id,
             sender,
             batch: Batch::default(),
+            tails: Default::default(),
         })
     }
     pub fn list(&mut self) {
@@ -391,6 +575,9 @@ impl Archive {
     pub fn show(&mut self, id: Option<Id>, title: String, headings: bool) {
         self.title = title;
         self.search.clear();
+        self.from.clear();
+        self.to.clear();
+        self.expanded = false;
         self.query = Query {
             session: id,
             headings,
@@ -400,12 +587,16 @@ impl Archive {
     }
     pub fn reload(&mut self) {
         self.query.text = self.search.trim().into();
+        self.query.from = self.from.trim().into();
+        self.query.to = self.to.trim().into();
+        self.pattern =
+            crate::filters::pattern(&self.query.text, self.query.regex).unwrap_or_default();
         self.query.cursor = None;
         self.trail.clear();
         self.fetch();
     }
     pub fn advance(&mut self) {
-        if self.search.trim() != self.query.text {
+        if self.pending() {
             self.query.start = None;
             self.reload();
             return;
@@ -425,7 +616,7 @@ impl Archive {
         }
     }
     pub fn back(&mut self) {
-        if self.search.trim() != self.query.text {
+        if self.pending() {
             self.query.start = None;
             self.reload();
             return;
@@ -454,13 +645,65 @@ impl Archive {
         }
         self.list();
     }
-    pub fn export(&self, raw: bool) {
-        if let (Some(id), Some(w)) = (self.query.session, &self.worker)
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name(if raw { "output.bin" } else { "session.txt" })
+    pub fn pending(&self) -> bool {
+        self.search.trim() != self.query.text
+            || self.from.trim() != self.query.from
+            || self.to.trim() != self.query.to
+    }
+    pub fn clean(&mut self, keep: Vec<Id>, all: bool) {
+        if let Some(w) = &self.worker {
+            let _ = w.tx.send(Action::Clean(keep, all));
+        }
+        self.list();
+    }
+    pub fn usage(&self) -> u64 {
+        if self.path.as_os_str().is_empty() {
+            return 0;
+        }
+        let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
+        size(&self.path)
+            + size(&self.path.with_extension("sqlite3-wal"))
+            + size(&self.path.with_extension("sqlite3-shm"))
+            + fs::read_dir(self.path.with_file_name("opened"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|f| size(&f.path()))
+                .sum::<u64>()
+    }
+    pub fn export(&mut self, dest: Destination) {
+        let Some(id) = self.query.session else {
+            return;
+        };
+        if dest == Destination::Filtered && self.pending() {
+            self.query.start = None;
+            self.reload();
+        }
+        let path = if matches!(
+            dest,
+            Destination::Code | Destination::Default | Destination::Folder
+        ) {
+            opened(&self.path, id)
+        } else {
+            let Some(p) = rfd::FileDialog::new()
+                .set_file_name(if dest == Destination::Raw {
+                    "output.bin"
+                } else {
+                    "session.log"
+                })
                 .save_file()
-        {
-            let _ = w.tx.send(Action::Export(id, path, raw));
+            else {
+                return;
+            };
+            p
+        };
+        if let Some(w) = &self.worker {
+            let _ = w.tx.send(Action::Export(
+                id,
+                path,
+                dest,
+                (dest == Destination::Filtered).then(|| self.query.clone()),
+            ));
         }
     }
     pub fn poll(&mut self) -> Option<String> {
@@ -494,6 +737,106 @@ impl Archive {
     }
 }
 
+fn opened(path: &Path, id: Id) -> PathBuf {
+    path.with_file_name("opened")
+        .join(format!("LumaTerm-{id}.log"))
+}
+fn prune(
+    db: &mut Connection,
+    path: &Path,
+    only: Option<Id>,
+    keep: &[Id],
+    all: bool,
+) -> Result<usize> {
+    let limit = if all {
+        Id::MAX
+    } else {
+        (Local::now() - chrono::Duration::days(30))
+            .timestamp_nanos_opt()
+            .context("无效时间")?
+    };
+    let tx = db.transaction()?;
+    let ids = tx
+        .prepare("SELECT id FROM sessions WHERE id<?1 AND (?2 IS NULL OR id=?2)")?
+        .query_map(params![limit, only], |row| row.get::<_, Id>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0;
+    for id in ids {
+        if keep.contains(&id) {
+            continue;
+        }
+        match fs::remove_file(opened(path, id)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        count += tx.execute("DELETE FROM sessions WHERE id=?", [id])?;
+    }
+    tx.commit()?;
+    if count > 0 {
+        db.execute_batch("VACUUM;PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    Ok(count)
+}
+fn open_file(path: &Path, dest: Destination) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = match dest {
+        Destination::Default | Destination::Folder => {
+            #[cfg(target_os = "macos")]
+            let op = "open";
+            #[cfg(windows)]
+            let op = "explorer.exe";
+            #[cfg(not(any(target_os = "macos", windows)))]
+            let op = "xdg-open";
+            Command::new(op)
+        }
+        Destination::Code => {
+            #[cfg(target_os = "macos")]
+            let c = {
+                let mut c = Command::new("open");
+                c.args(["-a", "Visual Studio Code"]);
+                c
+            };
+            #[cfg(windows)]
+            let c = {
+                let p = ["LOCALAPPDATA", "ProgramFiles"]
+                    .into_iter()
+                    .filter_map(std::env::var_os)
+                    .flat_map(|dir| [PathBuf::from(&dir).join("Programs"), PathBuf::from(dir)])
+                    .map(|dir| dir.join("Microsoft VS Code").join("Code.exe"))
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| "Code.exe".into());
+                Command::new(p)
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let c = Command::new("code");
+            c
+        }
+        _ => return Ok(()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let arg = if dest == Destination::Folder {
+        path.parent().context("路径无效")?
+    } else {
+        path
+    };
+    let mut child = cmd
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("未找到可用的外部程序")?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,7 +866,7 @@ mod tests {
             tab.log.command("second");
             tab.feed(b"partial");
             bytes.extend(b"partial");
-            tab.disconnect();
+            drop(tab);
         }
         let db = reader(&path).unwrap();
         let mut query = Query {
@@ -549,10 +892,10 @@ mod tests {
         let older = page(&db, &query).unwrap();
         assert_eq!(older[0].title, "line-05801  中文");
         let raw = dir.path().join("out.bin");
-        export(&db, id, &raw, true).unwrap();
+        export(&db, id, &raw, true, None).unwrap();
         assert_eq!(fs::read(&raw).unwrap(), bytes);
         let text = dir.path().join("out.txt");
-        export(&db, id, &text, false).unwrap();
+        export(&db, id, &text, false, None).unwrap();
         let text = fs::read_to_string(text).unwrap();
         assert!(text.starts_with("first\nline-00000"));
         assert!(text.ends_with("second\npartial"));
@@ -599,5 +942,85 @@ mod tests {
         assert_eq!(older[0].id, 40);
         q.cursor = Some(older[PAGE].id);
         assert_eq!(page(&db, &q).unwrap()[0].id, 240);
+    }
+
+    #[test]
+    fn filters_export_marks_and_safe_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let mut db = init(&path).unwrap();
+        for id in [1, 2] {
+            db.execute("INSERT INTO sessions(id,name,protocol,started) VALUES(?,'abc','local','2026-12-17 10:00:00')",[id]).unwrap();
+        }
+        let mut t = Tab::new(Profile::local());
+        t.log.command("cat status");
+        for row in ["WARN trying", "ERROR failure", "INFO ready", "ERROR late"] {
+            t.log.record(row.into());
+        }
+        let mut batch = Batch::default();
+        for (idx, mut line) in t.log.rows.into_iter().enumerate() {
+            line.day = "2026-12-17".into();
+            line.time = format!("10:0{idx}:00");
+            batch.rows.push(line);
+        }
+        store(&mut db, 1, batch).unwrap();
+        db.execute(
+            "UPDATE output SET flag=1,note='启动' WHERE session=1 AND seq=1",
+            [],
+        )
+        .unwrap();
+        let mut q = Query {
+            session: Some(1),
+            levels: 6,
+            regex: true,
+            text: "^(warn|error|info)".into(),
+            from: "2026-12-17 10:00".into(),
+            to: "2026-12-17 10:03".into(),
+            ..Default::default()
+        };
+        let rows = page(&db, &q).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "WARN trying");
+        let result = dir.path().join("result.log");
+        export(&db, 1, &result, false, Some(&q)).unwrap();
+        assert_eq!(
+            fs::read_to_string(result).unwrap(),
+            "WARN trying\nERROR failure\n"
+        );
+        q.text = "[".into();
+        assert!(page(&db, &q).is_err());
+        q.levels = 0;
+        q.text = "启动".into();
+        assert!(page(&db, &q).unwrap()[0].title.contains("起点"));
+        fs::create_dir_all(dir.path().join("opened")).unwrap();
+        fs::write(opened(&path, 1), "sample").unwrap();
+        assert_eq!(prune(&mut db, &path, None, &[2], true).unwrap(), 1);
+        assert!(!opened(&path, 1).exists());
+        assert_eq!(page(&db, &Query::default()).unwrap()[0].id, 2);
+    }
+    #[test]
+    fn migration_does_not_rewrite_legacy_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE sessions(id INTEGER PRIMARY KEY,name TEXT,protocol TEXT,started TEXT,lines INTEGER,tail TEXT);
+        CREATE TABLE output(id INTEGER PRIMARY KEY,session INTEGER,time TEXT,heading INTEGER,level INTEGER,text TEXT);
+        INSERT INTO sessions VALUES(1,'system','local','2026-12-16 00:00:00',1,'');
+        INSERT INTO output VALUES(23,1,'09:42:16',0,0,'host: kept');").unwrap();
+        drop(db);
+        drop(init(&path).unwrap());
+        let db = init(&path).unwrap();
+        let result = page(
+            &db,
+            &Query {
+                session: Some(1),
+                from: "2026-12-16".into(),
+                to: "2026-12-16".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result[0].id, 23);
+        assert_eq!(result[0].title, "host: kept");
     }
 }

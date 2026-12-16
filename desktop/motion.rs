@@ -3,7 +3,11 @@ use crate::{
     app::{App, Page},
     terminal::Mode,
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub struct View {
@@ -13,7 +17,9 @@ pub struct View {
     preview: bool,
     switcher: bool,
     history: bool,
-    light: bool,
+    variant: usize,
+    modal: bool,
+    sidebar: usize,
 }
 impl App {
     pub fn view_id(&self) -> View {
@@ -28,38 +34,61 @@ impl App {
             preview: self.preview.is_some(),
             switcher: self.switcher.open,
             history: self.pin_history,
-            light: self.config.light,
+            variant: self.config.palette,
+            modal: self.overlay(),
+            sidebar: self.config.sidebar,
         }
     }
 }
 
+// Position keys keep transitions local when lists or toolbars change length.
 #[derive(Default)]
-pub struct Transition {
-    last: Option<View>,
-    start: Option<Instant>,
+struct Motion {
+    enabled: bool,
+    active: HashMap<[i32; 4], Tween>,
 }
-impl Transition {
-    pub fn amount(&mut self, app: &App) -> u32 {
-        let next = app.view_id();
-        if self.last.replace(next).is_some_and(|v| v != next) {
-            self.start = Some(Instant::now());
-        }
-        if !app.config.animations {
-            self.start = None;
-        }
-        let Some(start) = self.start else {
-            return 0;
-        };
-        let t = start.elapsed().as_secs_f32() / Duration::from_millis(145).as_secs_f32();
-        if t >= 1. {
-            self.start = None;
-            return 0;
-        }
-        (104. * (1. - t).powi(2)).round() as u32
-    }
+struct Tween {
+    value: [f32; 2],
+    time: Instant,
 }
-pub fn fade(rgb: u32, base: u32, amount: u32) -> u32 {
-    let rb = ((rgb & 0xff00ff) * (256 - amount) + (base & 0xff00ff) * amount) >> 8;
-    let g = ((rgb & 0xff00) * (256 - amount) + (base & 0xff00) * amount) >> 8;
-    rb & 0xff00ff | g & 0xff00
+thread_local! { static MOTION:RefCell<Motion>=RefCell::default(); }
+pub fn begin(enabled: bool) {
+    MOTION.with_borrow_mut(|m| {
+        m.enabled = enabled;
+        m.active
+            .retain(|_, v| enabled && v.time.elapsed() < Duration::from_secs(2));
+    });
+}
+pub fn control(ui: &mut luma_ui::Ui, r: luma_ui::Rect, state: (bool, bool)) -> (f32, f32) {
+    let goal = [state.0 as u8 as f32, state.1 as u8 as f32];
+    MOTION.with_borrow_mut(|m| {
+        if !m.enabled {
+            return (goal[0], goal[1]);
+        }
+        let key = [r.x, r.y, r.w, r.h].map(|v| v.round() as i32);
+        if !state.0 && !state.1 && !m.active.contains_key(&key) {
+            return (0., 0.);
+        }
+        let now = Instant::now();
+        let v = m.active.entry(key).or_insert(Tween {
+            value: [0., 0.],
+            time: now,
+        });
+        let dt = now.duration_since(v.time).as_secs_f32().clamp(0.001, 0.036);
+        v.time = now;
+        for (i, target) in goal.into_iter().enumerate() {
+            let d = target - v.value[i];
+            if d.abs() > 0.015 {
+                v.value[i] += d * (1. - (-dt * if i == 0 { 27. } else { 50. }).exp());
+                ui.request_redraw_after(Duration::from_millis(16));
+            } else {
+                v.value[i] = target;
+            }
+        }
+        let [a, b] = v.value;
+        if a == 0. && b == 0. {
+            m.active.remove(&key);
+        }
+        (a, b)
+    })
 }

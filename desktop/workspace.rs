@@ -1,6 +1,6 @@
 use crate::{
     ai::Style,
-    app::{App, Confirm, Page},
+    app::{App, Page},
     config::{Entry, Protocol},
     files::Request,
     session::Input,
@@ -12,6 +12,10 @@ use luma_ui::{Text, Ui, mix};
 
 impl App {
     pub fn workspace(&mut self, ui: &mut Ui, r: R) {
+        if self.tabs[self.active].mode == Mode::Logs && self.tabs[self.active].log.expanded {
+            self.timeline_page(ui, r.inset(24.));
+            return;
+        }
         let t = ui.theme;
         let i = self.active;
         let tab = &mut self.tabs[i];
@@ -58,36 +62,38 @@ impl App {
         let mut index = tab.mode as usize;
         let mw = 82. * modes.len() as f32;
         if !matches!(tab.status, Status::Verify(_) | Status::Connecting)
-            && ui.at(R::new(r.right() - mw - 120., r.y + 16., mw, 40.), |ui| {
-                ui.segmented(modes, &mut index)
-            })
+            && ui.at(
+                R::new(
+                    r.right() - mw - if live { 18. } else { 120. },
+                    r.y + 16.,
+                    mw,
+                    40.,
+                ),
+                |ui| ui.segmented(modes, &mut index),
+            )
         {
             self.set_mode([Mode::Screen, Mode::Logs, Mode::Files][index]);
             return;
         }
-        if matches!(tab.status, Status::Closed(_)) {
-            if primary(
+        if matches!(tab.status, Status::Closed(_))
+            && primary(
                 ui,
                 R::new(r.right() - 102., r.y + 18., 82., 36.),
                 "重新连接",
-            ) {
-                self.reconnect();
-                return;
-            }
-        } else if ghost(
-            ui,
-            R::new(r.right() - 102., r.y + 18., 82., 36.),
-            if live { "断开" } else { "取消" },
-        ) {
-            self.confirm = Some(if live {
-                Confirm::Disconnect(i)
-            } else {
-                Confirm::Close(i)
-            });
+            )
+        {
+            self.reconnect();
             return;
         }
         rule(ui, R::new(r.x, r.y + 73., r.w, 1.));
         let mut body = R::new(r.x + 18., r.y + 90., r.w - 36., r.h - 106.);
+        if tab.mode == Mode::Screen {
+            self.lane_bar(ui, R::new(body.x, body.y - 5., body.w, 32.));
+            body.y += 34.;
+            body.h -= 34.;
+        }
+        let tab = &mut self.tabs[i];
+        let profile = &tab.current.profile;
         if let Status::Verify(fp) = &tab.status {
             let area = R::new(body.cx() - 296., body.cy() - 124., 592., 248.);
             panel(ui, area);
@@ -113,7 +119,11 @@ impl App {
                 R::new(area.right() - 245., area.bottom() - 66., 83., 38.),
                 "取消",
             ) {
-                self.close(i);
+                if self.tabs[i].others.is_empty() {
+                    self.close(i);
+                } else {
+                    self.tabs[i].close_lane();
+                }
                 return;
             }
             if primary(
@@ -257,7 +267,7 @@ impl App {
             "draft",
             R::new(r.x, r.y, r.w - 90., 40.),
             &tab.draft,
-            "输入命令   ·   ↑ ↓ 历史    Tab 补全    Enter 执行",
+            "输入命令",
         );
         if primary(ui, R::new(r.right() - 80., r.y, 80., 40.), "执行") {
             let cmd = tab.draft.clone();
@@ -266,26 +276,13 @@ impl App {
             return;
         }
         let hint = if raw {
-            format!(
-                "直接输入   ·   {} × {}   ·   Ctrl + Shift + K 命令栏",
-                tab.size.0, tab.size.1
-            )
-        } else if self.editor.focus == "draft" {
-            "命令栏   ·   Esc 返回终端   ·   行首空格跳过历史".into()
+            format!("{} × {}", tab.size.0, tab.size.1)
         } else if tab.mode == Mode::Logs {
-            format!(
-                "实时区 {} 行   ·   点击命令标题展开或折叠",
-                tab.log.rows.len()
-            )
+            format!("实时区  {} 行", tab.log.rows.len())
         } else {
-            "点击终端直接输入".into()
+            String::new()
         };
-        sub(ui, R::new(r.x + 2., r.y + 47., r.w - 235., 24.), &hint);
-        if ghost(ui, R::new(r.right() - 230., r.y + 45., 65., 26.), "中断") {
-            let result = self.tabs[self.active].write(vec![3]);
-            self.check(result);
-            return;
-        }
+        sub(ui, R::new(r.x + 2., r.y + 47., r.w - 200., 24.), &hint);
         if ghost(ui, R::new(r.right() - 161., r.y + 45., 72., 26.), "粘贴") {
             let res = self.paste();
             self.check(res);
@@ -370,8 +367,8 @@ impl App {
     }
     pub fn copy_screen(&mut self) {
         let tab = &mut self.tabs[self.active];
-        let screen = tab.parser.screen();
-        let s = if let Some((a, b)) = tab.selection.take().filter(|(a, b)| a != b) {
+        let screen = tab.current.parser.screen();
+        let s = if let Some((a, b)) = tab.current.selection.take().filter(|(a, b)| a != b) {
             let (start, end) = (a.min(b), a.max(b));
             screen.contents_between(start.0, start.1, end.0, end.1 + 1)
         } else {
@@ -581,7 +578,7 @@ impl App {
         let x = r.x;
         let y = r.y;
         let end = r.right();
-        let w = r.w - 321.;
+        let w = r.w - 367.;
         self.editor.field(
             ui,
             "filter",
@@ -591,7 +588,7 @@ impl App {
         );
         if button(
             ui,
-            R::new(end - 312., y, 50., 34.),
+            R::new(end - 359., y, 48., 34.),
             ".*",
             if log.regex { 4 } else { 0 },
         ) {
@@ -600,7 +597,7 @@ impl App {
         }
         if button(
             ui,
-            R::new(end - 255., y, 84., 34.),
+            R::new(end - 304., y, 84., 34.),
             "仅匹配行",
             if self.config.filter_only_matching {
                 4
@@ -612,16 +609,39 @@ impl App {
             log.change_filter();
             self.dirty = true;
         }
-        let label = if log.filter == 0 {
-            "全部级别"
-        } else {
-            LEVELS[log.filter - 1]
-        };
-        if btn(ui, R::new(end - 164., y, 90., 34.), label) {
-            log.filter = (log.filter + 1) % 6;
-            log.change_filter();
+        if button(
+            ui,
+            R::new(end - 213., y, 85., 34.),
+            if self.config.plain_text {
+                "原文"
+            } else {
+                "自动排版"
+            },
+            if self.config.plain_text { 0 } else { 4 },
+        ) {
+            self.config.plain_text ^= true;
+            self.dirty = true;
         }
-        let export = btn(ui, R::new(end - 67., y, 67., 34.), "导出");
+        if button(
+            ui,
+            R::new(end - 122., y, 122., 34.),
+            &crate::filters::label(log.filter),
+            if log.filter != 0 || self.chrome.levels {
+                4
+            } else {
+                0
+            },
+        ) {
+            self.chrome.levels ^= true;
+        }
+        let y = if self.chrome.levels {
+            if crate::filters::levels(ui, R::new(x, y + 41., r.w, 31.), &mut log.filter) {
+                log.change_filter();
+            }
+            y + 39.
+        } else {
+            y
+        };
         let only = self.config.filter_only_matching;
         let mut results = match log.results(only) {
             Ok(p) => p,
@@ -637,20 +657,6 @@ impl App {
             }
         };
         let visible = &results.rows;
-        if export
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("terminal.log")
-                .save_file()
-        {
-            let output = visible
-                .iter()
-                .map(|&i| log.rows[i].text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let result = std::fs::write(path, output);
-            self.check(result.map_err(Into::into));
-            return;
-        }
         let y = y + 44.;
         let marked = !log.marks.is_empty();
         let progress = log.ai.is_some();
@@ -714,15 +720,20 @@ impl App {
             return;
         }
         if marked
+            && !self.config.plain_text
             && btn(
                 ui,
                 R::new(x + 172., y, 74., 32.),
-                if log.styled { "看原文" } else { "看美化" },
+                if log.styled { "关闭 AI" } else { "显示 AI" },
             )
         {
             log.styled ^= true;
         }
-        let left = if marked { x + 254. } else { x + 178. };
+        let left = if marked && !self.config.plain_text {
+            x + 254.
+        } else {
+            x + 178.
+        };
         let mut status_x = left;
         if log.read.resume_filter.is_some() {
             if btn(ui, R::new(left, y, 84., 32.), "恢复筛选") {
@@ -782,9 +793,9 @@ impl App {
             log.reset();
             return;
         }
-        let mut area = R::new(x, y + 43., r.w, r.h - 87.);
+        let mut area = R::new(x, y + 43., r.w, r.bottom() - y - 43.);
         let mut tooltip = None;
-        if log.timeline {
+        if log.timeline && r.w >= 500. {
             let width = (r.w * 0.24).clamp(166., 242.);
             let mut rail = R::new(area.right() - width, area.y, width, area.h);
             if log.truncated && log.recording.is_some() {
@@ -800,6 +811,9 @@ impl App {
                 rail.h -= 44.;
             }
             let (clicked, tip) = log.rail(ui, rail, self.editor.mouse, visible);
+            if log.expanded {
+                return;
+            }
             if clicked {
                 self.editor.focus("");
             }
@@ -862,7 +876,19 @@ impl App {
         for (j, &i) in visible.iter().skip(first).take(cap).enumerate() {
             let row = &log.rows[i];
             let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
-            let style = log.marks.get(&row.id).copied().filter(|_| log.styled);
+            let style = log
+                .marks
+                .get(&row.id)
+                .copied()
+                .filter(|_| log.styled && !self.config.plain_text);
+            use crate::rich::{Kind, Render};
+            let kind = match style {
+                Some(Style::Code) => Kind::Code,
+                Some(Style::Row) => Kind::Pair,
+                Some(Style::Title) => Kind::Heading,
+                None if !self.config.plain_text => row.kind,
+                _ => Kind::Plain,
+            };
             let color = ink(
                 t,
                 match style {
@@ -901,7 +927,7 @@ impl App {
                     }
                     p.text(
                         R::new(x + 9., a.y, 86., h),
-                        &row.time,
+                        &crate::filters::clock(row),
                         Text::new(12., t.muted),
                     );
                     p.text(
@@ -942,8 +968,11 @@ impl App {
                 }
                 continue;
             }
-            let body = R::new(x + 143., a.y, a.w - 152., h);
-            let click = ui.clickable(a, |p, hover, _| {
+            if icon_btn(ui, R::new(a.right() - 26., a.y + 1., 26., h - 2.), "arrow") {
+                self.chrome.inspect = Some((row.text.clone(), kind, 0));
+            }
+            let body = R::new(x + 143., a.y, a.w - 174., h);
+            let click = ui.clickable(R::new(a.x, a.y, a.w - 27., a.h), |p, hover, _| {
                 if hover || style.is_some() || selected || hit {
                     let c = if hit {
                         mix(t.background, ink(t, GOLD), 0.16)
@@ -973,20 +1002,27 @@ impl App {
                 }
                 p.text(
                     R::new(x + 8., a.y, 70., h),
-                    &row.time,
+                    &crate::filters::clock(row),
                     Text::new(11.5, t.muted),
                 );
                 let tag = match style {
                     Some(Style::Ok) => "OK",
                     Some(Style::Title) => "TITLE",
                     Some(Style::Code) => "CODE",
+                    Some(Style::Error) => "ERROR",
+                    Some(Style::Warn) => "WARN",
+                    _ if row.level == 0 => kind.badge().unwrap_or(LEVELS[0]),
                     _ => LEVELS[row.level],
                 };
                 badge(
                     p,
                     R::new(x + 78., a.cy() - 9., 53., 18.),
                     tag,
-                    color,
+                    if row.level == 0 && kind.badge().is_some() {
+                        kind.color(t)
+                    } else {
+                        color
+                    },
                     t.background,
                 );
                 let fg = if matches!(
@@ -997,34 +1033,17 @@ impl App {
                 } else {
                     t.text
                 };
-                let value = &row.text;
-                if pattern.is_none()
-                    && style == Some(Style::Row)
-                    && let Some(split) = value.find([':', '：', '='])
-                {
-                    let key = &value[..split];
-                    let val = &value[split..];
-                    let offset = body.w * 0.35;
-                    if p.measure(key, Text::new(fs, t.text)) < offset - 8. {
-                        p.text(
-                            R::new(body.x, body.y, offset - 6., h),
-                            key,
-                            Text::new(fs, t.accent),
-                        );
-                        p.text(
-                            R::new(body.x + offset, body.y, body.w - offset, h),
-                            val,
-                            Text::new(fs, t.text),
-                        );
-                        return;
-                    }
-                }
-                let style = if style == Some(Style::Title) {
-                    Text::new(fs, fg).bold()
+                if style.is_some() && kind == Kind::Plain {
+                    matched_text(p, body, &row.text, Text::new(fs, fg), pattern.as_ref(), t);
                 } else {
-                    Text::new(fs, fg)
-                };
-                matched_text(p, body, value, style, pattern.as_ref(), t);
+                    Render {
+                        mono: &mut self.mono,
+                        theme: t,
+                        size: fs,
+                        search: pattern.as_ref(),
+                    }
+                    .draw(p, body, &row.text, kind);
+                }
             });
             if click {
                 log.peek = None;

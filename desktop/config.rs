@@ -156,10 +156,16 @@ pub struct Config {
     pub staging: Vec<Entry>,
     pub font_size: u16,
     pub spacing: u16,
+    pub long_scrollback: bool,
     pub light: bool,
+    pub palette: usize,
+    pub sidebar: usize,
+    pub guided: bool,
+    pub wallpaper: Option<PathBuf>,
     pub history_enabled: bool,
     pub record_output: bool,
     pub animations: bool,
+    pub plain_text: bool,
     pub filter_only_matching: bool,
     pub fingerprints: BTreeMap<String, String>,
     pub dsh: String,
@@ -176,10 +182,16 @@ impl Default for Config {
             staging: vec![],
             font_size: 15,
             spacing: 6,
+            long_scrollback: false,
             light: false,
+            palette: 0,
+            sidebar: 0,
+            guided: false,
+            wallpaper: None,
             history_enabled: true,
             record_output: true,
             animations: true,
+            plain_text: false,
             filter_only_matching: false,
             fingerprints: BTreeMap::new(),
             dsh: "dsh".into(),
@@ -191,6 +203,8 @@ impl Default for Config {
 }
 impl Config {
     fn normalize(&mut self) -> Result<()> {
+        self.palette = if self.light { 3 } else { self.palette.min(2) };
+        self.sidebar = self.sidebar.min(2);
         self.font_size = self.font_size.clamp(11, 24);
         self.spacing = self.spacing.clamp(2, 14);
         self.ai_timeout = self.ai_timeout.clamp(20, 900);
@@ -224,7 +238,7 @@ impl Config {
             "无法识别个人配置"
         );
         // Process credentials, executable paths and trust decisions are local only.
-        for key in ["fingerprints", "dsh", "aiEnabled"] {
+        for key in ["fingerprints", "dsh", "aiEnabled", "wallpaper", "guided"] {
             obj.as_object_mut().unwrap().remove(key);
         }
         let mut next = Self::default();
@@ -263,6 +277,8 @@ impl Config {
             imported.light = true;
         }
         imported.normalize()?;
+        imported.wallpaper = self.wallpaper.clone();
+        imported.guided = true;
         imported.dsh = self.dsh.clone();
         imported.fingerprints = self.fingerprints.clone();
         *self = imported;
@@ -274,7 +290,7 @@ impl Config {
         let mut tmp = NamedTempFile::new_in(dir)?;
         let mut value = serde_json::to_value(self)?;
         if export {
-            for key in ["fingerprints", "dsh", "aiEnabled"] {
+            for key in ["fingerprints", "dsh", "aiEnabled", "wallpaper", "guided"] {
                 value.as_object_mut().unwrap().remove(key);
             }
             for p in value["connections"].as_array_mut().unwrap() {

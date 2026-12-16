@@ -153,9 +153,7 @@ impl Journal {
         {
             let row = R::new(list.x, list.y + i as f32 * 51., list.w - 6., 50.);
             let active = current == cmd.id;
-            let in_filter = visible
-                .binary_search_by_key(&cmd.id, |&idx| self.rows[idx].unit)
-                .is_ok();
+            let in_filter = visible.iter().any(|&idx| self.rows[idx].unit == cmd.id);
             let dot = row.x + 12.;
             let center = row.y + 14.;
             let start = if i == 0 { center } else { row.y };
@@ -194,7 +192,11 @@ impl Journal {
                 }
                 p.text(
                     R::new(row.x + 32., row.y + 3., row.w - 38., 20.),
-                    &cmd.time,
+                    &self
+                        .markers
+                        .get(&cmd.id)
+                        .map(|(f, s)| format!("{}  {}  {s}", symbol(*f), cmd.time))
+                        .unwrap_or_else(|| crate::filters::clock(cmd)),
                     Text::new(11.5, t.muted),
                 );
                 let color = if !in_filter {
@@ -224,11 +226,16 @@ impl Journal {
                 clicked = true;
             }
         } else {
-            sub(
+            if btn(
                 ui,
-                R::new(area.x + 19., area.bottom() - 30., area.w - 20., 28.),
-                "↑ ↓ 预览  ·  点击定位",
-            );
+                R::new(area.x + 16., area.bottom() - 32., area.w - 22., 32.),
+                "展开时间线  ↗",
+            ) {
+                self.expanded = true;
+                self.full_scroll = self.timeline_scroll;
+                self.hover.clear();
+                return (true, None);
+            }
         }
         let wait = self
             .hover
@@ -277,6 +284,197 @@ impl Journal {
                 line,
                 13.,
                 t.text,
+            );
+        }
+    }
+}
+
+pub fn symbol(flag: usize) -> &'static str {
+    if flag == 1 {
+        "▶ 起点"
+    } else {
+        "■ 终点"
+    }
+}
+impl crate::app::App {
+    pub fn timeline_page(&mut self, ui: &mut Ui, r: R) {
+        let tab = &mut self.tabs[self.active];
+        let t = ui.theme;
+        title(
+            ui,
+            R::new(r.x, r.y, r.w - 285., 40.),
+            &format!("时间线   ·   {}", tab.title),
+        );
+        if btn(ui, R::new(r.right() - 112., r.y, 112., 36.), "返回日志") {
+            tab.log.expanded = false;
+            return;
+        }
+        if tab.log.recording.is_some()
+            && btn(ui, R::new(r.right() - 238., r.y, 116., 36.), "全部归档")
+        {
+            tab.log.expanded = false;
+            self.open_tab_archive(true);
+            return;
+        }
+        let log = &mut tab.log;
+        let list = R::new(r.x, r.y + 58., r.w, r.h - 58.);
+        let commands = log
+            .rows
+            .iter()
+            .filter(|row| row.heading)
+            .collect::<Vec<_>>();
+        if commands.is_empty() {
+            sub(ui, list, "还没有命令");
+            return;
+        }
+        let cap = (list.h / 74.) as usize;
+        scroll(
+            ui,
+            list,
+            &mut log.full_scroll,
+            commands.len(),
+            cap,
+            self.editor.mouse,
+        );
+        for (i, c) in commands.iter().skip(log.full_scroll).take(cap).enumerate() {
+            let y = list.y + i as f32 * 74.;
+            let id = c.id;
+            let marker = log.markers.get(&id);
+            let accent = if marker.is_some_and(|(flag, _)| *flag == 2) {
+                ink(t, GOLD)
+            } else {
+                t.accent
+            };
+            let x = list.x;
+            ui.paint
+                .line(&[(x + 12., y), (x + 12., y + 74.)], 1.5, t.border);
+            ui.paint.circle(x + 12., y + 31., 5., accent);
+            if marker.is_none() {
+                ui.paint.circle(x + 12., y + 31., 3.2, t.background);
+            }
+            let block = R::new(x + 32., y + 1., list.w - 42., 65.);
+            if ui.clickable(
+                R::new(block.x, block.y, block.w - 102., block.h),
+                |p, h, _| {
+                    p.rounded(
+                        block,
+                        10.,
+                        if h || log.selected == Some(id) {
+                            t.soft
+                        } else {
+                            t.surface
+                        },
+                    );
+                    p.text(
+                        R::new(x + 48., y + 7., 125., 25.),
+                        &format!("{}   T{}", c.time, c.lane),
+                        Text::new(13., t.muted),
+                    );
+                    p.text(
+                        R::new(x + 174., y + 7., block.w - 262., 25.),
+                        &c.text,
+                        Text::new(15., t.text).bold(),
+                    );
+                    if let Some((flag, note)) = marker {
+                        p.text(
+                            R::new(x + 48., y + 32., block.w - 144., 25.),
+                            &format!("{}    {note}", symbol(*flag)),
+                            Text::new(13., accent),
+                        );
+                    } else {
+                        let lines = log
+                            .rows
+                            .iter()
+                            .filter(|l| l.unit == id && !l.heading)
+                            .count();
+                        p.text(
+                            R::new(x + 48., y + 32., 270., 25.),
+                            &format!("{lines} 行"),
+                            Text::new(12., t.muted),
+                        );
+                    }
+                },
+            ) {
+                log.expanded = false;
+                log.jump = Some(id);
+                log.reveal = true;
+                self.editor.focus("");
+                return;
+            }
+            if btn(
+                ui,
+                R::new(block.right() - 96., y + 16., 80., 33.),
+                if marker.is_some() {
+                    "编辑标记"
+                } else {
+                    "＋ 标记"
+                },
+            ) {
+                let (kind, note) = marker.cloned().unwrap_or((1, String::new()));
+                self.chrome.marker = Some((id, kind, note));
+                self.editor.focus("marker");
+                return;
+            }
+        }
+    }
+    pub fn marker_editor(&mut self, ui: &mut Ui, b: R) {
+        let a = R::new(b.cx() - 232., b.cy() - 132., 464., 264.);
+        panel(ui, a);
+        let (_, kind, note) = self.chrome.marker.as_mut().unwrap();
+        bold(
+            ui,
+            R::new(a.x + 23., a.y + 17., 400., 32.),
+            "时间线标记",
+            19.,
+            ui.theme.text,
+        );
+        let mut idx = *kind - 1;
+        if ui.at(R::new(a.x + 22., a.y + 62., 420., 38.), |ui| {
+            ui.segmented(&["▶ 起点", "■ 终点"], &mut idx)
+        }) {
+            *kind = idx + 1;
+        }
+        self.editor.field(
+            ui,
+            "marker",
+            R::new(a.x + 22., a.y + 117., 420., 41.),
+            note,
+            "说明",
+        );
+        if danger(ui, R::new(a.x + 22., a.y + 200., 82., 38.), "移除") {
+            self.save_marker(true);
+            return;
+        }
+        if btn(ui, R::new(a.right() - 206., a.y + 200., 82., 38.), "取消") {
+            self.chrome.marker = None;
+            self.editor.focus("");
+            return;
+        }
+        if primary(ui, R::new(a.right() - 112., a.y + 200., 90., 38.), "保存") {
+            self.save_marker(false);
+        }
+    }
+    pub fn save_marker(&mut self, remove: bool) {
+        let Some((id, flag, note)) = self.chrome.marker.take() else {
+            return;
+        };
+        self.editor.focus("");
+        let log = &mut self.tabs[self.active].log;
+        if !log.contains(id) {
+            self.notice("命令已移出实时区");
+            return;
+        }
+        let note = note.trim().chars().take(256).collect::<String>();
+        if remove {
+            log.markers.remove(&id);
+        } else {
+            log.markers.insert(id, (flag, note.clone()));
+        }
+        if let Some(rec) = &mut log.recording {
+            rec.mark(
+                id,
+                if remove { 0 } else { flag },
+                if remove { String::new() } else { note },
             );
         }
     }

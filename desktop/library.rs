@@ -15,7 +15,18 @@ impl App {
             Page::History => "命令历史",
             _ => "暂存区",
         };
-        title(ui, R::new(r.x, r.y, r.w, 38.), label);
+        if self.show_template || self.detail.is_some() {
+            title(ui, R::new(r.x, r.y, r.w, 38.), label);
+        } else {
+            let pages = [Page::Commands, Page::History, Page::Staging];
+            let mut idx = pages.iter().position(|p| *p == self.page).unwrap_or(0);
+            if ui.at(R::new(r.x, r.y, 304., 38.), |ui| {
+                ui.segmented(&["快捷命令", "命令历史", "暂存区"], &mut idx)
+            }) {
+                self.page(pages[idx]);
+                return;
+            }
+        }
         if self.show_template {
             if ghost(ui, R::new(r.right() - 84., r.y, 84., 38.), "返回") {
                 self.show_template = false;
@@ -248,11 +259,10 @@ impl App {
         }
     }
     pub fn settings(&mut self, ui: &mut Ui, r: R) {
-        let t = ui.theme;
         title(ui, R::new(r.x, r.y, r.w, 36.), "偏好设置");
         let left = r.x;
         let right = r.right();
-        let y = r.y + 60.;
+        let y = r.y + 48.;
         let w = (r.w * 0.5 - 28.).min(370.);
         let cfg = &mut self.config;
         if ui.at(R::new(r.right() - 168., r.y + 4., 168., 30.), |ui| {
@@ -260,12 +270,13 @@ impl App {
         }) {
             self.dirty = true;
         }
-        let mut light = cfg.light as usize;
+        let mut light = cfg.palette;
         sub(ui, R::new(left, y, w, 25.), "界面主题");
         if ui.at(R::new(left, y + 30., w, 38.), |ui| {
-            ui.segmented(&["深色", "浅色"], &mut light)
+            ui.segmented(&["潮汐", "石墨", "星云", "晴空"], &mut light)
         }) {
-            cfg.light = light == 1;
+            cfg.palette = light;
+            cfg.light = light == 3;
             self.dirty = true;
         }
         sub(ui, R::new(right - w, y, w, 25.), "SSH 默认端口");
@@ -302,49 +313,52 @@ impl App {
             self.dirty = true;
         }
         rule(ui, R::new(left, y + 209., r.w, 1.));
-        bold(ui, R::new(left, y + 226., r.w, 25.), "AI 美化", 16., t.text);
-        sub(
-            ui,
-            R::new(left, y + 255., r.w, 24.),
-            "手动确认后，所选命令的输出会传给本机 DSH 及其配置的模型。请先检查敏感信息。",
-        );
-        sub(ui, R::new(left, y + 291., w, 24.), "DSH 可执行文件");
+        if btn(ui, R::new(left, y + 222., 123., 36.), "导入背景图") {
+            let result = self.wallpaper();
+            self.check(result);
+            return;
+        }
+        if cfg.wallpaper.is_some() && ghost(ui, R::new(left + 130., y + 222., 78., 36.), "移除") {
+            cfg.wallpaper = None;
+            self.chrome.wall = None;
+            self.dirty = true;
+        }
+        if btn(ui, R::new(right - 122., y + 222., 122., 36.), "使用引导") {
+            self.chrome.welcome = true;
+        }
+        sub(ui, R::new(left, y + 275., w, 24.), "DSH 可执行文件");
         self.editor.field(
             ui,
             "dsh",
-            R::new(left, y + 319., r.w - 194., 37.),
+            R::new(left, y + 303., r.w - 194., 37.),
             &cfg.dsh,
             "dsh",
         );
         sub(
             ui,
-            R::new(right - 174., y + 291., 174., 24.),
+            R::new(right - 174., y + 275., 174., 24.),
             "超时秒数  ·  20–900",
         );
         self.editor.field(
             ui,
             "timeout",
-            R::new(right - 174., y + 319., 174., 37.),
+            R::new(right - 174., y + 303., 174., 37.),
             &self.timeout,
             "300",
         );
-        rule(ui, R::new(left, y + 379., r.w, 1.));
-        bold(
-            ui,
-            R::new(left, y + 397., r.w, 25.),
-            "本地数据",
-            16.,
-            t.text,
-        );
-        sub(
-            ui,
-            R::new(left, y + 425., r.w, 24.),
-            "导出文件含命令历史和暂存内容，不含凭据、信任记录及 DSH 路径。",
-        );
-        if btn(ui, R::new(left, y + 463., 110., 38.), "导入配置") {
+        rule(ui, R::new(left, y + 360., r.w, 1.));
+        sub(ui, R::new(left, y + 375., w, 34.), "新终端回滚行数");
+        let mut size = usize::from(cfg.long_scrollback);
+        if ui.at(R::new(right - 208., y + 375., 208., 34.), |ui| {
+            ui.segmented(&["1,000", "3,000"], &mut size)
+        }) {
+            cfg.long_scrollback = size == 1;
+            self.dirty = true;
+        }
+        if btn(ui, R::new(left, y + 434., 110., 38.), "导入配置") {
             self.confirm = Some(Confirm::Import);
         }
-        if btn(ui, R::new(left + 120., y + 463., 110., 38.), "导出配置")
+        if btn(ui, R::new(left + 120., y + 434., 110., 38.), "导出配置")
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("LumaTerm.json")
                 .save_file()
@@ -354,17 +368,10 @@ impl App {
         }
         if danger(
             ui,
-            R::new(right - 122., y + 463., 122., 38.),
+            R::new(right - 122., y + 434., 122., 38.),
             "清除已存密码",
         ) {
             self.confirm = Some(Confirm::Forget);
-        }
-        if r.h > 640. {
-            sub(
-                ui,
-                R::new(left, r.bottom() - 31., r.w, 28.),
-                "Ctrl + Shift + T   本地终端      Ctrl + Tab   切换会话      Ctrl + Shift + F   搜索日志      Ctrl + Shift + K   命令栏",
-            );
         }
     }
 }

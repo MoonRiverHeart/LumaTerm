@@ -1,5 +1,6 @@
 use crate::{
     app::{App, Confirm},
+    archive::Destination,
     widgets::*,
 };
 use luma_ui::{Text, Ui, mix};
@@ -41,41 +42,69 @@ impl App {
             }
             bold(
                 ui,
-                R::new(x + 88., y, r.w - 408., 36.),
+                R::new(x + 85., y, r.w - 410., 36.),
                 &self.archive.title,
                 18.,
                 t.text,
             );
-            if btn(ui, R::new(end - 291., y, 96., 36.), "导出全文") {
-                self.archive.export(false);
+            if btn(ui, R::new(end - 312., y, 104., 36.), "导出全文") {
+                self.archive.export(Destination::Text);
             }
-            if btn(ui, R::new(end - 187., y, 100., 36.), "原始字节") {
-                self.archive.export(true);
+            if btn(ui, R::new(end - 201., y, 110., 36.), "导出筛选") {
+                self.archive.export(Destination::Filtered);
             }
-            if danger(ui, R::new(end - 78., y, 78., 36.), "删除") {
+            if danger(ui, R::new(end - 84., y, 84., 36.), "删除") {
                 self.confirm = self.archive.query.session.map(Confirm::RemoveArchive);
             }
+            if button(
+                ui,
+                R::new(end - 104., y + 44., 104., 30.),
+                if self.config.plain_text {
+                    "原文"
+                } else {
+                    "自动排版"
+                },
+                if self.config.plain_text { 0 } else { 4 },
+            ) {
+                self.config.plain_text ^= true;
+                self.dirty = true;
+            }
+            for (i, (name, dest)) in [
+                ("文件管理器", Destination::Folder),
+                ("默认应用", Destination::Default),
+                ("VS Code", Destination::Code),
+                ("原始字节", Destination::Raw),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if ghost(ui, R::new(x + i as f32 * 102., y + 44., 100., 30.), name) {
+                    self.archive.export(dest);
+                }
+            }
         } else {
-            title(ui, R::new(x, y, 240., 36.), "终端归档");
-            let mut active = self.config.record_output;
-            if ui.at(R::new(end - 197., y + 3., 197., 30.), |ui| {
-                ui.switch("自动保存输出", &mut active)
+            title(ui, R::new(x, y, 200., 36.), "终端归档");
+            let mut recording = self.config.record_output;
+            if ui.at(R::new(end - 178., y + 2., 178., 30.), |ui| {
+                ui.switch("自动保存输出", &mut recording)
             }) {
                 self.recording_toggle();
-                return;
+            }
+            let usage = self.archive.usage();
+            sub(
+                ui,
+                R::new(x, y + 47., r.w - 272., 30.),
+                &format!("本机明文存储     {:.2} MiB", usage as f64 / 1048576.),
+            );
+            if btn(ui, R::new(end - 252., y + 44., 140., 32.), "清理 30 天前") {
+                self.confirm = Some(Confirm::Clean(false));
+            }
+            if danger(ui, R::new(end - 106., y + 44., 106., 32.), "清理全部") {
+                self.confirm = Some(Confirm::Clean(true));
             }
         }
         if let Some(error) = &self.archive.error {
-            text(ui, R::new(x, y + 46., r.w, 28.), error, 13., ink(t, RED));
-        } else {
-            let info = if single {
-                "搜索整个会话，点击命令查看之后的输出。原始字节包含 ANSI 控制序列。"
-            } else if self.config.record_output {
-                "终端输出以明文保存在本机，可能包含敏感信息。不会按时间或行数自动清理。"
-            } else {
-                "已暂停自动保存。已有的归档仍可查看。"
-            };
-            sub(ui, R::new(x, y + 46., r.w, 28.), info);
+            text(ui, R::new(x, y + 78., r.w, 20.), error, 12., ink(t, RED));
         }
         let a = &mut self.archive;
         if let Some(idx) = a.detail
@@ -90,7 +119,13 @@ impl App {
                 self.copy(text);
                 return;
             }
-            let lines = crate::library::wrap(&item.title, (r.w / 14.) as usize);
+            let kind = if self.config.plain_text {
+                crate::rich::Kind::Plain
+            } else {
+                item.kind
+            };
+            let raw = crate::rich::format_detail(&item.title, kind);
+            let lines = crate::library::wrap(&raw, (r.w / 9.) as usize);
             let cap = (list.h / 24.) as usize;
             scroll(
                 ui,
@@ -101,53 +136,105 @@ impl App {
                 self.editor.mouse,
             );
             for (i, v) in lines.iter().skip(a.detail_scroll).take(cap).enumerate() {
-                text(
-                    ui,
+                crate::rich::Render {
+                    mono: &mut self.mono,
+                    theme: t,
+                    size: 14.,
+                    search: None,
+                }
+                .draw(
+                    &mut ui.paint,
                     R::new(list.x, list.y + i as f32 * 24., list.w, 24.),
                     v,
-                    14.,
-                    t.text,
+                    kind,
                 );
             }
             return;
         }
-        let bar = y + 88.;
+        let bar = y + 101.;
+        let extra = if single { 352. } else { 152. };
         self.editor.field(
             ui,
             "record_query",
-            R::new(x, bar, r.w - if single { 263. } else { 165. }, 37.),
+            R::new(x, bar, r.w - extra, 35.),
             &a.search,
             if single {
-                "搜索全量文本，按 Enter 查询"
+                "搜索全文或标记"
             } else {
-                "按名称、协议或日期搜索"
+                "名称、协议或日期"
             },
         );
-        if btn(ui, R::new(end - 156., bar, 73., 37.), "搜索") {
-            a.query.start = None;
-            a.reload();
+        let mut apply = false;
+        let mut left = end - extra + 6.;
+        if button(
+            ui,
+            R::new(left, bar, 45., 35.),
+            ".*",
+            if a.query.regex { 4 } else { 0 },
+        ) {
+            a.query.regex ^= true;
+            apply = true;
         }
-        if btn(ui, R::new(end - 76., bar, 76., 37.), "最新") {
-            a.search.clear();
-
-            a.query.start = None;
-            a.query.headings = false;
-            a.reload();
-        }
-        if single
-            && button(
+        left += 51.;
+        if single {
+            if button(
                 ui,
-                R::new(end - 254., bar, 91., 37.),
+                R::new(left, bar, 80., 35.),
                 "仅命令",
                 if a.query.headings { 4 } else { 0 },
-            )
-        {
-            a.query.headings ^= true;
+            ) {
+                a.query.headings ^= true;
+                a.query.levels = 0;
+                apply = true;
+            }
+            if button(
+                ui,
+                R::new(left + 87., bar, 106., 35.),
+                &crate::filters::label(a.query.levels),
+                if a.expanded || a.query.levels != 0 {
+                    4
+                } else {
+                    0
+                },
+            ) {
+                a.expanded ^= true;
+            }
+        }
+        if btn(ui, R::new(end - 94., bar, 94., 35.), "最新") {
+            let headings = false;
+            let id = a.query.session;
+            a.show(id, a.title.clone(), headings);
+            return;
+        }
+        let w = (r.w - 109.) / 2.;
+        self.editor.field(
+            ui,
+            "from_time",
+            R::new(x, bar + 43., w, 35.),
+            &a.from,
+            "开始   YYYY-MM-DD 或 HH:mm",
+        );
+        self.editor.field(
+            ui,
+            "to_time",
+            R::new(x + w + 8., bar + 43., w, 35.),
+            &a.to,
+            "结束   YYYY-MM-DD 或 HH:mm",
+        );
+        apply |= primary(ui, R::new(end - 94., bar + 43., 94., 35.), "查询");
+        let mut top = bar + 90.;
+        if single && a.expanded {
+            if crate::filters::levels(ui, R::new(x, top, r.w, 31.), &mut a.query.levels) {
+                a.query.headings = false;
+                apply = true;
+            }
+            top += 39.;
+        }
+        if apply {
             a.query.start = None;
-
             a.reload();
         }
-        let list = R::new(x, bar + 56., r.w, r.h - 200.);
+        let list = R::new(x, top, r.w, r.bottom() - top - 47.);
         let h = if single { 32. } else { 58. };
         let cap = (list.h / h) as usize;
         scroll(
@@ -171,14 +258,7 @@ impl App {
                 Text::new(14., t.muted).center(),
             );
         }
-        let search = if a.query.text.is_empty() {
-            None
-        } else {
-            regex::RegexBuilder::new(&regex::escape(&a.query.text))
-                .case_insensitive(true)
-                .build()
-                .ok()
-        };
+        let search = &a.pattern;
         for (j, item) in a.rows.iter().skip(a.scroll).take(cap).enumerate() {
             let row = R::new(x, list.y + j as f32 * h, r.w - 9., h - 1.);
             if ui.clickable(row, |p, hover, _| {
@@ -196,17 +276,27 @@ impl App {
                 }
                 if single {
                     p.text(
-                        R::new(x + 6., row.y, 74., row.h),
+                        R::new(x + 6., row.y, 112., row.h),
                         &item.time,
                         Text::new(12., t.muted),
                     );
                     p.text(
-                        R::new(x + 91., row.y, 56., row.h),
+                        R::new(x + 122., row.y, 68., row.h),
                         &item.tag,
                         Text::new(11., t.muted),
                     );
-                    let area = R::new(x + 153., row.y, row.w - 170., row.h);
-                    matched_text(p, area, &item.title, Text::new(14., c), search.as_ref(), t);
+                    let area = R::new(x + 186., row.y, row.w - 196., row.h);
+                    if item.heading || self.config.plain_text {
+                        matched_text(p, area, &item.title, Text::new(14., c), search.as_ref(), t);
+                    } else {
+                        crate::rich::Render {
+                            mono: &mut self.mono,
+                            theme: t,
+                            size: 14.,
+                            search: search.as_ref(),
+                        }
+                        .draw(p, area, &item.title, item.kind);
+                    }
                 } else {
                     icon(p, "terminal", x + 19., row.cy(), t.muted);
                     matched_text(
@@ -237,6 +327,9 @@ impl App {
                     a.query.start = Some(item.id);
                     a.query.headings = false;
                     a.search.clear();
+                    a.from.clear();
+                    a.to.clear();
+                    a.query.levels = 0;
 
                     a.reload();
                 } else {

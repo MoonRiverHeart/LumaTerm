@@ -6,8 +6,32 @@ pub const BLUE: Color = 0xa5b9d0;
 pub const RED: Color = 0xd2a09d;
 pub const GOLD: Color = 0xc7b292;
 
-pub fn palette(light: bool) -> Theme {
-    if light {
+pub fn palette(variant: usize) -> Theme {
+    if variant == 0 {
+        Theme {
+            background: 0x101721,
+            surface: 0x171f2c,
+            soft: 0x212e40,
+            border: 0x2e4056,
+            text: 0xe5eefb,
+            muted: 0x9cacc1,
+            accent: 0x75bafa,
+            hover: 0x94cbff,
+            pressed: 0x5da4e8,
+        }
+    } else if variant == 2 {
+        Theme {
+            background: 0x141425,
+            surface: 0x1c1d35,
+            soft: 0x292943,
+            border: 0x3c3e60,
+            text: 0xeeeaff,
+            muted: 0xaaaac9,
+            accent: 0xb69aff,
+            hover: 0xcebaff,
+            pressed: 0xa387ef,
+        }
+    } else if variant == 3 {
         Theme {
             background: 0xf5f6f8,
             surface: 0xffffff,
@@ -34,6 +58,17 @@ pub fn palette(light: bool) -> Theme {
     }
 }
 pub fn ink(t: Theme, c: Color) -> Color {
+    if c == ACCENT || c == BLUE {
+        return t.accent;
+    }
+    if t.background != 0x16181c && t.background != 0xf5f6f8 {
+        return match c {
+            RED => 0xff9195,
+            GOLD => 0xf2bf79,
+            0x9bb8ac => 0x62d5be,
+            _ => c,
+        };
+    }
     if t.background == 0xf5f6f8 {
         mix(c, 0x001325, 0.44)
     } else {
@@ -77,36 +112,36 @@ pub fn danger(ui: &mut Ui, r: R, s: &str) -> bool {
 }
 pub fn button(ui: &mut Ui, r: R, s: &str, k: usize) -> bool {
     let t = ui.theme;
-    ui.clickable(r, |p, h, d| {
-        let (bg, fg) = match k {
-            1 => (
-                if d {
-                    t.pressed
-                } else if h {
-                    t.hover
-                } else {
-                    t.accent
-                },
-                if t.accent == ACCENT {
-                    0x1a2534
-                } else {
-                    0xffffff
-                },
-            ),
-            2 => (if h { t.soft } else { 0 }, if h { t.text } else { t.muted }),
-            3 => (
-                mix(t.background, RED, if h { 0.23 } else { 0.1 }),
-                ink(t, RED),
-            ),
-            4 => (mix(t.surface, t.accent, 0.12), t.accent),
-            _ => (if h { mix(t.soft, t.text, 0.07) } else { t.soft }, t.text),
-        };
-        if bg != 0 {
-            p.rounded(r, 7., bg);
-        }
-        let style = Text::new(13.5, fg).center();
-        p.text(r, s, if k == 1 { style.bold() } else { style });
-    })
+    let mut state = (false, false);
+    let clicked = ui.clickable(r, |_, h, d| state = (h, d));
+    let (hover, press) = crate::motion::control(ui, r, state);
+    let p = &mut ui.paint;
+    let (bg, fg) = match k {
+        1 => (
+            mix(mix(t.accent, t.hover, hover), t.pressed, press),
+            if t.background == 0xf5f6f8 {
+                0xffffff
+            } else {
+                0x101925
+            },
+        ),
+        2 => (0, mix(t.muted, t.text, hover)),
+        3 => (
+            mix(t.background, ink(t, RED), 0.12 + 0.12 * hover),
+            ink(t, RED),
+        ),
+        4 => (mix(t.surface, t.accent, 0.14 + 0.09 * hover), t.accent),
+        _ => (mix(t.soft, t.text, 0.08 * hover), t.text),
+    };
+    let rect = r.inset(press * 1.2);
+    if bg != 0 {
+        p.rounded(rect, 7., bg);
+    } else if hover > 0.01 {
+        p.rounded(rect, 7., mix(t.background, t.soft, hover));
+    }
+    let style = Text::new(13.5, fg).center();
+    p.text(rect, s, if k == 1 { style.bold() } else { style });
+    clicked
 }
 pub fn badge(p: &mut Painter, r: R, s: &str, c: Color, bg: Color) {
     p.rounded(r, 5., mix(bg, c, 0.12));
@@ -212,12 +247,25 @@ pub fn icon(p: &mut Painter, name: &str, x: f32, y: f32, c: Color) {
 }
 pub fn icon_btn(ui: &mut Ui, r: R, name: &str) -> bool {
     let t = ui.theme;
-    ui.clickable(r, |p, h, _| {
-        if h {
-            p.rounded(r, 6., t.soft);
-        }
-        icon(p, name, r.cx(), r.cy(), if h { t.text } else { t.muted });
-    })
+    let mut state = (false, false);
+    let click = ui.clickable(r, |_, h, d| state = (h, d));
+    let (hover, press) = crate::motion::control(ui, r, state);
+    if hover > 0.01 {
+        fill(
+            ui,
+            r.inset(press),
+            7.,
+            mix(t.surface, t.accent, hover * 0.13),
+        );
+    }
+    icon(
+        &mut ui.paint,
+        name,
+        r.cx(),
+        r.cy() + press,
+        mix(t.muted, t.accent, hover),
+    );
+    click
 }
 pub fn scroll(ui: &mut Ui, rect: R, first: &mut usize, total: usize, cap: usize, mouse: [f32; 2]) {
     if rect.contains(mouse) {
@@ -287,7 +335,7 @@ impl Editor {
                 return;
             }
             "\x03" => {
-                if self.focus != "secret" {
+                if !matches!(self.focus, "secret" | "lane_secret") {
                     let _ = copy(&mut self.clipboard, s.clone());
                 }
                 return;
@@ -325,7 +373,7 @@ impl Editor {
         self.fields.push(id);
         let t = ui.theme;
         let active = self.focus == id;
-        let mask = id == "secret";
+        let mask = matches!(id, "secret" | "lane_secret");
         let masked;
         let value = if mask {
             masked = "•".repeat(s.chars().count());
