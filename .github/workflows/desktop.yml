@@ -1,0 +1,39 @@
+name: LumaTerm desktop
+on:
+  push:
+    branches: [main, codex/luma-terminal]
+    tags: ['v2.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+        env:
+          LUMATERM_SHELL: /bin/sh
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaTerm-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            target/release/lumaterm
+            target/release/lumaterm.exe
+          if-no-files-found: error
