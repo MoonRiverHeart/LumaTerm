@@ -156,6 +156,9 @@ impl App {
                 );
             }) {
                 self.page(page);
+                if page == Page::Recordings {
+                    self.archive.list();
+                }
             }
         }
         rule(ui, R::new(20., 290., r.w - 40., 1.));

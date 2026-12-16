@@ -60,6 +60,13 @@ impl Search {
         while self.hits.front().is_some_and(|id| *id < first.id) {
             self.hits.pop_front();
         }
+        // The first row may be a retained heading with evicted output.
+        if let Some(second) = rows.get(1) {
+            let keep = usize::from(self.hits.front() == Some(&first.id));
+            while self.hits.get(keep).is_some_and(|id| *id < second.id) {
+                self.hits.remove(keep);
+            }
+        }
         let start = rows.partition_point(|r| r.id <= self.scanned);
         for row in rows.iter().skip(start) {
             if (self.filter == 0 || (!row.heading && self.filter == row.level + 1))
@@ -108,7 +115,14 @@ impl Journal {
         cache.update(&self.rows)?;
         let hits: Vec<_> = cache.hits.iter().copied().collect();
         let first = self.rows.front().map_or(0, |r| r.id);
-        let positions = hits.iter().map(|id| (id - first) as usize);
+        let last = self.rows.back().map_or(0, |r| r.id);
+        let positions = hits.iter().map(|&id| {
+            if id == first {
+                0
+            } else {
+                self.rows.len() - 1 - (last - id) as usize
+            }
+        });
         let rows = if only {
             positions.collect()
         } else {
@@ -218,5 +232,37 @@ mod tests {
         j.find_next(false);
         j.seek_hit(&r, 3);
         assert_eq!(j.read.hit, Some(5004));
+    }
+
+    #[test]
+    fn one_long_command_keeps_its_heading_and_evicts_old_hits() {
+        let mut log = Journal::default();
+        log.command("task");
+        log.record("task early".into());
+        log.query = "task".into();
+        assert_eq!(log.results(true).unwrap().hits, [1, 2]);
+        for n in 0..12_000 {
+            log.record(format!("line {n}"));
+        }
+        log.record("task final".into());
+        assert_eq!(log.title(), "task");
+        assert!(log.truncated);
+        assert_eq!(log.rows.len(), 5000);
+        assert!(!log.contains(2));
+        assert!(log.contains(1));
+        let r = log.results(true).unwrap();
+        assert_eq!(r.hits, [1, 12003]);
+        assert_eq!(r.rows, [0, 4999]);
+        log.jump = Some(1);
+        assert!(log.locate(&r.rows));
+        assert_eq!(log.selected, Some(1));
+        log.command("next");
+        for _ in 0..5001 {
+            log.record("more".into());
+        }
+        assert_eq!(log.rows.front().unwrap().text, "next");
+        assert!(!log.contains(1));
+        log.query = "task".into();
+        assert!(log.results(true).unwrap().hits.is_empty());
     }
 }

@@ -274,7 +274,7 @@ impl App {
             "命令栏   ·   Esc 返回终端   ·   行首空格跳过历史".into()
         } else if tab.mode == Mode::Logs {
             format!(
-                "保留 {} 行   ·   点击命令标题选择或折叠",
+                "实时区 {} 行   ·   点击命令标题展开或折叠",
                 tab.log.rows.len()
             )
         } else {
@@ -466,17 +466,14 @@ impl App {
         }
         if screen.scrollback() > 0
             && screen.scrollback() == screen.scrollback_len()
-            && let Some(record) = &tab.log.recording
+            && tab.log.recording.is_some()
             && btn(
                 ui,
                 R::new(r.right() - 255., r.bottom() - 34., 122., 32.),
                 "查看全部归档",
             )
         {
-            let id = record.id;
-            let name = tab.title.clone();
-            self.page(Page::Recordings);
-            self.archive.show(Some(id), name);
+            self.open_tab_archive(false);
             return;
         }
         if screen.scrollback() > 0
@@ -778,12 +775,7 @@ impl App {
             self.editor.focus("");
         }
         if ghost(ui, R::new(end - 119., y, 58., 32.), "归档") {
-            let id = log.recording.as_ref().map(|r| r.id);
-            let name = self.tabs[self.active].title.clone();
-            self.page(Page::Recordings);
-            if id.is_some() {
-                self.archive.show(id, name);
-            }
+            self.open_tab_archive(false);
             return;
         }
         if ghost(ui, R::new(end - 60., y, 60., 32.), "清屏") {
@@ -794,7 +786,19 @@ impl App {
         let mut tooltip = None;
         if log.timeline {
             let width = (r.w * 0.24).clamp(166., 242.);
-            let rail = R::new(area.right() - width, area.y, width, area.h);
+            let mut rail = R::new(area.right() - width, area.y, width, area.h);
+            if log.truncated && log.recording.is_some() {
+                if btn(
+                    ui,
+                    R::new(rail.x + 15., rail.y, rail.w - 21., 32.),
+                    "查看全部命令  ›",
+                ) {
+                    self.open_tab_archive(true);
+                    return;
+                }
+                rail.y += 44.;
+                rail.h -= 44.;
+            }
             let (clicked, tip) = log.rail(ui, rail, self.editor.mouse, visible);
             if clicked {
                 self.editor.focus("");
@@ -905,9 +909,20 @@ impl App {
                         if folded { "+" } else { "−" },
                         Text::new(16., t.accent),
                     );
+                    let mut label = R::new(x + 127., a.y, a.w - 135., h);
+                    if i == 0
+                        && let Some(next) = log.rows.get(1)
+                        && next.id > row.id + 1
+                    {
+                        let gap = format!("前 {} 行已移出实时区", next.id - row.id - 1);
+                        let font = Text::new(12., t.muted);
+                        let width = p.measure(&gap, font) + 4.;
+                        label.w -= width + 8.;
+                        p.text(R::new(a.right() - width - 8., a.y, width, h), &gap, font);
+                    }
                     matched_text(
                         p,
-                        R::new(x + 127., a.y, a.w - 135., h),
+                        label,
                         &row.text,
                         Text::new(fs, t.accent).bold(),
                         pattern.as_ref(),

@@ -385,11 +385,15 @@ impl Archive {
             batch: Batch::default(),
         })
     }
-    pub fn show(&mut self, id: Option<Id>, title: String) {
+    pub fn list(&mut self) {
+        self.show(None, String::new(), false);
+    }
+    pub fn show(&mut self, id: Option<Id>, title: String, headings: bool) {
         self.title = title;
         self.search.clear();
         self.query = Query {
             session: id,
+            headings,
             ..Query::default()
         };
         self.reload();
@@ -448,7 +452,7 @@ impl Archive {
         if let Some(w) = &self.worker {
             let _ = w.tx.send(Action::Remove(id));
         }
-        self.show(None, String::new());
+        self.list();
     }
     pub fn export(&self, raw: bool) {
         if let (Some(id), Some(w)) = (self.query.session, &self.worker)

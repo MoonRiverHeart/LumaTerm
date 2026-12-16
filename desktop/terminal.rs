@@ -54,6 +54,7 @@ pub struct Line {
 pub struct Journal {
     pub recording: Option<crate::archive::Recording>,
     pub timeline: bool,
+    pub truncated: bool,
     pub peek: Option<u64>,
     pub jump: Option<u64>,
     pub reveal: bool,
@@ -97,21 +98,38 @@ impl Journal {
                 rec.flush();
             }
         }
-        if self.rows.len() > 5000
-            && let Some(old) = self.rows.pop_front()
-        {
-            self.marks.remove(&old.id);
-            self.folded.remove(&old.id);
-            if self.peek == Some(old.id) {
-                self.peek = None;
-            }
-            if self.jump == Some(old.id) {
-                self.jump = None;
-            }
-            if self.selected == Some(old.id) {
-                self.selected = None;
+        // Keep the leading command while any of its output is in view. A
+        // gap after the heading is allowed, but output IDs stay monotonic.
+        if self.rows.len() > 5000 {
+            self.truncated = true;
+            let pinned = self.rows[0].heading && self.rows[0].id == self.rows[1].unit;
+            self.evict(usize::from(pinned));
+            if pinned && self.rows[0].id != self.rows[1].unit {
+                self.evict(0);
             }
         }
+    }
+    fn evict(&mut self, index: usize) {
+        let Some(old) = self.rows.remove(index) else {
+            return;
+        };
+        self.marks.remove(&old.id);
+        self.folded.remove(&old.id);
+        if self.peek == Some(old.id) {
+            self.peek = None;
+        }
+        if self.jump == Some(old.id) {
+            self.jump = None;
+        }
+        if self.selected == Some(old.id) {
+            self.selected = None;
+        }
+        if self.read.hit == Some(old.id) {
+            self.read.hit = None;
+        }
+    }
+    pub fn contains(&self, id: u64) -> bool {
+        self.rows.binary_search_by_key(&id, |row| row.id).is_ok()
     }
     pub fn command(&mut self, cmd: &str) {
         self.push(cmd.into(), true);
@@ -189,7 +207,7 @@ impl Journal {
             match job.rx.try_recv() {
                 Ok(ai::Update::Insert(changes)) => {
                     for (k, v) in changes {
-                        if self.rows.front().is_some_and(|r| k >= r.id) {
+                        if self.contains(k) {
                             self.marks.insert(k, v);
                         }
                     }

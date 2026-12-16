@@ -5,6 +5,17 @@ use crate::{
 use luma_ui::{Text, Ui, mix};
 
 impl App {
+    pub fn open_tab_archive(&mut self, headings: bool) {
+        let tab = &self.tabs[self.active];
+        let id = tab.log.recording.as_ref().map(|recording| recording.id);
+        let title = tab.title.clone();
+        self.page(crate::app::Page::Recordings);
+        if id.is_some() {
+            self.archive.show(id, title, headings);
+        } else {
+            self.archive.list();
+        }
+    }
     pub fn recording_toggle(&mut self) {
         self.config.record_output ^= true;
         for tab in &mut self.tabs {
@@ -25,7 +36,7 @@ impl App {
         if single {
             if btn(ui, R::new(x, y, 74., 36.), "‹  归档") {
                 self.editor.focus("");
-                self.archive.show(None, String::new());
+                self.archive.list();
                 return;
             }
             bold(
@@ -221,7 +232,7 @@ impl App {
             }) {
                 self.editor.focus("");
                 if !single {
-                    a.show(Some(item.id), item.title.clone());
+                    a.show(Some(item.id), item.title.clone(), false);
                 } else if item.heading && a.query.start != Some(item.id) {
                     a.query.start = Some(item.id);
                     a.query.headings = false;

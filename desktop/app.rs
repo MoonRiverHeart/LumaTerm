@@ -188,9 +188,6 @@ impl App {
             t.log.hover.clear();
             t.log.peek = None;
         }
-        if page == Page::Recordings {
-            self.archive.show(None, String::new());
-        }
         self.reveal_tab = page == Page::Session;
         self.page = page;
         self.editor.focus("");
@@ -580,7 +577,7 @@ impl App {
                 && self.archive.query.session.is_some()
                 && self.editor.focus.is_empty()
             {
-                self.archive.show(None, String::new());
+                self.archive.list();
             } else if self.preview.is_some() {
                 self.preview = None;
             } else if self.show_template {
@@ -713,9 +710,7 @@ impl App {
             .context("请先预览要发送的输出")?
             .clone();
         ensure!(
-            lines
-                .iter()
-                .all(|(id, _)| log.rows.front().is_some_and(|row| row.id <= *id)),
+            lines.iter().all(|(id, _)| log.contains(*id)),
             "日志已滚出缓冲，请重新选择"
         );
         log.ai = Some(crate::ai::start(
