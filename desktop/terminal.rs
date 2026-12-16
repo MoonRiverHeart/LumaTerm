@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use chrono::Local;
 use encoding_rs::Decoder;
-use regex::{Regex, RegexBuilder};
+
 use std::{
     collections::{HashSet, VecDeque},
     num::NonZeroU16,
@@ -58,6 +58,7 @@ pub struct Journal {
     pub jump: Option<u64>,
     pub reveal: bool,
     pub timeline_scroll: usize,
+    pub hover: crate::timeline::Hover,
     pub rows: VecDeque<Line>,
     pub unit: u64,
     pub folded: HashSet<u64>,
@@ -65,7 +66,7 @@ pub struct Journal {
     pub query: String,
     pub regex: bool,
     pub filter: usize,
-    pub scroll: usize,
+    pub read: crate::reading::Reading,
     pub ai: Option<Job>,
     pub marks: Marks,
     pub styled: bool,
@@ -96,9 +97,6 @@ impl Journal {
                 rec.flush();
             }
         }
-        if self.scroll > 0 {
-            self.scroll += 1;
-        }
         if self.rows.len() > 5000
             && let Some(old) = self.rows.pop_front()
         {
@@ -120,7 +118,7 @@ impl Journal {
         self.awaiting_echo = true;
         self.raw_enter = false;
         self.selected = None;
-        self.scroll = 0;
+        self.follow();
     }
     pub fn record(&mut self, text: String) {
         // The interactive shell can echo a submitted command, once. Never
@@ -176,53 +174,6 @@ impl Journal {
             .find(|r| r.id == self.selected.unwrap_or(self.unit))
             .map(|r| r.text.clone())
             .unwrap_or_else(|| "会话输出".into())
-    }
-    pub fn pattern(&self) -> Result<Option<Regex>> {
-        if self.query.is_empty() {
-            return Ok(None);
-        }
-        let needle = if self.regex {
-            self.query.clone()
-        } else {
-            regex::escape(&self.query)
-        };
-        Ok(Some(
-            RegexBuilder::new(&needle)
-                .size_limit(1024 * 1024)
-                .case_insensitive(true)
-                .build()?,
-        ))
-    }
-    pub fn visible(&self, only: bool, pattern: Option<&Regex>) -> Vec<usize> {
-        let matched = |row: &Line| {
-            (self.filter == 0 || (!row.heading && row.level + 1 == self.filter))
-                && pattern.is_none_or(|re| re.is_match(&row.text))
-        };
-        let filtering = pattern.is_some() || self.filter > 0;
-        let units: HashSet<_> = if filtering && !only {
-            self.rows
-                .iter()
-                .filter(|r| matched(r))
-                .map(|r| r.unit)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                if !filtering {
-                    r.heading || !self.folded.contains(&r.unit)
-                } else if only {
-                    matched(r)
-                } else {
-                    units.contains(&r.unit)
-                        && (r.heading || self.filter == 0 || r.level + 1 == self.filter)
-                }
-            })
-            .map(|(i, _)| i)
-            .collect()
     }
     pub fn reset(&mut self) {
         *self = Self {
@@ -307,6 +258,9 @@ pub enum Status {
     Closed(String),
 }
 pub struct Tab {
+    pub title: String,
+    pub draft_cursor: Option<(usize, bool)>,
+    pub unread: u64,
     pub profile: Profile,
     pub status: Status,
     pub mode: Mode,
@@ -356,6 +310,9 @@ impl Tab {
             .gbk
             .then(|| encoding_rs::GBK.new_decoder_without_bom_handling());
         Self {
+            title: profile.name.clone(),
+            draft_cursor: None,
+            unread: 0,
             profile,
             status: Status::Connecting,
             mode: Mode::Screen,
@@ -510,6 +467,7 @@ impl Tab {
         Ok(())
     }
     pub fn poll(&mut self) -> Option<String> {
+        let before = self.log.next;
         let mut notice = self.log.update_ai();
         for _ in 0..32 {
             let Some(link) = &self.link else {
@@ -558,6 +516,9 @@ impl Tab {
         if let Some(rec) = &mut self.log.recording {
             rec.flush();
         }
+        self.unread = self
+            .unread
+            .saturating_add(self.log.next.saturating_sub(before));
         notice
     }
 }
@@ -588,13 +549,14 @@ mod tests {
         j.command("next");
         j.regex = true;
         j.query = "error [0-9]+".into();
-        let re = j.pattern().unwrap();
-        assert_eq!(j.visible(false, re.as_ref()), vec![0, 1, 2]);
-        assert_eq!(j.visible(true, re.as_ref()), vec![2]);
+
+        assert_eq!(j.results(false).unwrap().rows, vec![0, 1, 2]);
+        assert_eq!(j.results(true).unwrap().rows, vec![2]);
+        j.query.clear();
         j.folded.insert(1);
-        assert_eq!(j.visible(false, None), vec![0, 3]);
+        assert_eq!(j.results(false).unwrap().rows, vec![0, 3]);
         j.query = "[".into();
-        assert!(j.pattern().is_err());
+        assert!(j.results(false).is_err());
     }
 
     #[test]
@@ -606,7 +568,7 @@ mod tests {
         log.record("hidden".into());
         log.record("WARN matching".into());
         log.query = "warn".into();
-        let ids = log.visible(true, log.pattern().unwrap().as_ref());
+        let ids = log.results(true).unwrap().rows;
         let frozen = log.preview(&ids).unwrap();
         log.record("WARN arrived after confirmation".into());
         assert_eq!(frozen, vec![(5, "WARN matching".to_string())]);

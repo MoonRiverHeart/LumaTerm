@@ -41,7 +41,7 @@ impl App {
         bold(
             ui,
             R::new(r.x + 40., r.y + 11., r.w - 435., 30.),
-            &profile.name,
+            &tab.title,
             17.,
             t.text,
         );
@@ -474,7 +474,7 @@ impl App {
             )
         {
             let id = record.id;
-            let name = tab.profile.name.clone();
+            let name = tab.title.clone();
             self.page(Page::Recordings);
             self.archive.show(Some(id), name);
             return;
@@ -599,7 +599,7 @@ impl App {
             if log.regex { 4 } else { 0 },
         ) {
             log.regex ^= true;
-            log.scroll = 0;
+            log.change_filter();
         }
         if button(
             ui,
@@ -612,7 +612,7 @@ impl App {
             },
         ) {
             self.config.filter_only_matching ^= true;
-            log.scroll = 0;
+            log.change_filter();
             self.dirty = true;
         }
         let label = if log.filter == 0 {
@@ -622,10 +622,11 @@ impl App {
         };
         if btn(ui, R::new(end - 164., y, 90., 34.), label) {
             log.filter = (log.filter + 1) % 6;
-            log.scroll = 0;
+            log.change_filter();
         }
         let export = btn(ui, R::new(end - 67., y, 67., 34.), "导出");
-        let pattern = match log.pattern() {
+        let only = self.config.filter_only_matching;
+        let mut results = match log.results(only) {
             Ok(p) => p,
             Err(_) => {
                 text(
@@ -638,7 +639,7 @@ impl App {
                 return;
             }
         };
-        let visible = log.visible(self.config.filter_only_matching, pattern.as_ref());
+        let visible = &results.rows;
         if export
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("terminal.log")
@@ -673,7 +674,7 @@ impl App {
                 self.notice("请先开启 DSH 美化，再返回该会话");
                 return;
             } else {
-                match log.preview(&visible) {
+                match log.preview(visible) {
                     Ok(lines) => {
                         self.preview = Some(lines);
                         self.preview_scroll = 0;
@@ -725,11 +726,46 @@ impl App {
             log.styled ^= true;
         }
         let left = if marked { x + 254. } else { x + 178. };
-        sub(
-            ui,
-            R::new(left, y, end - left - 188., 32.),
-            &format!("{} 行   ·   {}", visible.len(), log.title()),
-        );
+        let mut status_x = left;
+        if log.read.resume_filter.is_some() {
+            if btn(ui, R::new(left, y, 84., 32.), "恢复筛选") {
+                (log.query, log.filter) = log.read.resume_filter.take().unwrap();
+                log.follow();
+                self.editor.focus("filter");
+                return;
+            }
+            status_x += 92.;
+        } else if !log.query.is_empty() || log.filter != 0 {
+            let pos = log
+                .read
+                .hit
+                .and_then(|id| results.hits.binary_search(&id).ok())
+                .map(|i| format!("{} / {}", i + 1, results.hits.len()))
+                .unwrap_or_else(|| format!("{} 行命中", results.hits.len()));
+            sub(ui, R::new(left, y, 88., 32.), &pos);
+            if results.hits.len() > 1 && end - left >= 350. {
+                if btn(ui, R::new(left + 87., y, 30., 32.), "↑") {
+                    log.find_next(true);
+                }
+                if btn(ui, R::new(left + 121., y, 30., 32.), "↓") {
+                    log.find_next(false);
+                }
+            }
+            status_x += 161.;
+        }
+        if log.read.top.is_some() && end - status_x >= 278. {
+            if button(ui, R::new(status_x, y, 78., 32.), "↓ 最新", 4) {
+                log.follow();
+                log.selected = None;
+                log.reveal = true;
+            }
+        } else if end - status_x >= 285. {
+            sub(
+                ui,
+                R::new(status_x, y, end - status_x - 200., 32.),
+                &format!("{} 行   ·   {}", visible.len(), log.title()),
+            );
+        }
         if button(
             ui,
             R::new(end - 192., y, 72., 32.),
@@ -737,12 +773,13 @@ impl App {
             if log.timeline { 4 } else { 2 },
         ) {
             log.timeline ^= true;
+            log.hover.clear();
             log.peek = None;
             self.editor.focus("");
         }
         if ghost(ui, R::new(end - 119., y, 58., 32.), "归档") {
             let id = log.recording.as_ref().map(|r| r.id);
-            let name = self.tabs[self.active].profile.name.clone();
+            let name = self.tabs[self.active].title.clone();
             self.page(Page::Recordings);
             if id.is_some() {
                 self.archive.show(id, name);
@@ -754,39 +791,43 @@ impl App {
             return;
         }
         let mut area = R::new(x, y + 43., r.w, r.h - 87.);
+        let mut tooltip = None;
         if log.timeline {
-            let width = (r.w * 0.24).clamp(175., 242.);
+            let width = (r.w * 0.24).clamp(166., 242.);
             let rail = R::new(area.right() - width, area.y, width, area.h);
-            if log.rail(ui, rail, self.editor.mouse, &visible) {
+            let (clicked, tip) = log.rail(ui, rail, self.editor.mouse, visible);
+            if clicked {
                 self.editor.focus("");
             }
+            tooltip = tip;
             area.w -= width + 12.;
         }
-        if let Some(id) = log.jump
-            && !visible.iter().any(|&idx| log.rows[idx].unit == id)
-        {
-            log.query.clear();
-            log.filter = 0;
-            ui.request_redraw();
-            return;
+        if log.locate(visible) {
+            // Restore the command's full geometry before anchoring the viewport.
+            results = log.results(only).expect("the same or a cleared filter");
         }
+        let visible = &results.rows;
+        let pattern = &results.pattern;
         let end = area.right();
         let fs = self.config.font_size as f32;
         let h = fs + self.config.spacing as f32 + 5.;
         let cap = (area.h / h) as usize;
-        if area.contains(self.editor.mouse) {
-            log.scroll = log
-                .scroll
-                .saturating_add_signed((ui.scroll_delta() * 3.).round() as isize);
-        }
-        let was_folded = log.jump.is_some_and(|id| log.folded.contains(&id));
-        log.locate(&visible, cap);
-        if was_folded {
+        let delta = if area.contains(self.editor.mouse) {
+            (-ui.scroll_delta() * 3.).round() as isize
+        } else {
+            0
+        };
+        let previous = log.read.hit;
+        log.seek_hit(&results, cap);
+        if previous != log.read.hit {
             ui.request_redraw();
         }
         let max = visible.len().saturating_sub(cap);
-        log.scroll = log.scroll.min(max);
-        let first = max - log.scroll;
+        let was_paused = log.read.top.is_some();
+        let first = log.first_row(visible, cap, delta);
+        if was_paused != log.read.top.is_some() {
+            ui.request_redraw();
+        }
         if max > 0 {
             let size = (area.h * cap as f32 / visible.len() as f32).max(16.);
             fill(
@@ -804,7 +845,7 @@ impl App {
         if visible.is_empty() {
             sub(
                 ui,
-                R::new(x, area.y + 12., r.w, 36.),
+                R::new(x, area.y + 12., area.w, 36.),
                 if log.rows.is_empty() {
                     "还没有完整输出行。交互式输入请切换到「终端」。"
                 } else {
@@ -834,19 +875,26 @@ impl App {
                     ][row.level],
                 },
             );
-            let selected = log.selected.unwrap_or(log.unit) == row.unit;
+            let selected = log.selected == Some(row.unit);
+            let hit = log.read.hit == Some(row.id);
             if row.heading {
-                let folded = log.folded.contains(&row.unit);
+                let folded =
+                    log.folded.contains(&row.unit) && log.query.is_empty() && log.filter == 0;
                 if ui.clickable(a.inset(1.), |p, hover, _| {
                     p.rounded(
                         a.inset(1.),
                         5.,
-                        if selected || hover {
-                            mix(t.surface, t.accent, 0.11)
+                        if hit {
+                            mix(t.surface, ink(t, GOLD), 0.22)
+                        } else if selected || hover {
+                            mix(t.surface, t.accent, if selected { 0.20 } else { 0.11 })
                         } else {
                             t.soft
                         },
                     );
+                    if selected {
+                        p.rounded(R::new(x, a.y + 1., 3., h - 2.), 1., t.accent);
+                    }
                     p.text(
                         R::new(x + 9., a.y, 86., h),
                         &row.time,
@@ -857,28 +905,37 @@ impl App {
                         if folded { "+" } else { "−" },
                         Text::new(16., t.accent),
                     );
-                    p.text(
+                    matched_text(
+                        p,
                         R::new(x + 127., a.y, a.w - 135., h),
                         &row.text,
                         Text::new(fs, t.accent).bold(),
+                        pattern.as_ref(),
+                        t,
                     );
                 }) {
-                    if selected || folded {
+                    if log.query.is_empty() && log.filter == 0 {
                         if folded {
                             log.folded.remove(&row.unit);
                         } else {
                             log.folded.insert(row.unit);
                         }
                     }
+                    log.peek = None;
+                    log.reveal = true;
                     log.selected = Some(row.unit);
                 }
                 continue;
             }
             let body = R::new(x + 143., a.y, a.w - 152., h);
             let click = ui.clickable(a, |p, hover, _| {
-                if hover || style.is_some() {
-                    let c = if hover {
+                if hover || style.is_some() || selected || hit {
+                    let c = if hit {
+                        mix(t.background, ink(t, GOLD), 0.16)
+                    } else if hover {
                         t.soft
+                    } else if selected {
+                        mix(t.background, t.accent, 0.07)
                     } else {
                         mix(
                             t.background,
@@ -892,8 +949,12 @@ impl App {
                     };
                     p.rounded(a, 3., c);
                 }
-                if style.is_some() {
-                    p.rounded(R::new(x, a.y + 1., 2.5, h - 2.), 1., color);
+                if selected || style.is_some() {
+                    p.rounded(
+                        R::new(x, a.y, 2.5, h),
+                        0.,
+                        if selected { t.accent } else { color },
+                    );
                 }
                 p.text(
                     R::new(x + 8., a.y, 70., h),
@@ -922,20 +983,8 @@ impl App {
                     t.text
                 };
                 let value = &row.text;
-                if let Some(m) = pattern.as_ref().and_then(|re| re.find(value)) {
-                    let start = body.x + p.measure(&value[..m.start()], Text::new(fs, fg));
-                    let width = p
-                        .measure(m.as_str(), Text::new(fs, fg))
-                        .min(body.right() - start);
-                    if width > 0. {
-                        p.rounded(
-                            R::new(start, a.y + 2., width, h - 4.),
-                            2.,
-                            mix(t.background, GOLD, 0.35),
-                        );
-                    }
-                }
-                if style == Some(Style::Row)
+                if pattern.is_none()
+                    && style == Some(Style::Row)
                     && let Some(split) = value.find([':', '：', '='])
                 {
                     let key = &value[..split];
@@ -960,12 +1009,17 @@ impl App {
                 } else {
                     Text::new(fs, fg)
                 };
-                p.text(body, value, style);
+                matched_text(p, body, value, style, pattern.as_ref(), t);
             });
             if click {
+                log.peek = None;
+                log.reveal = true;
                 log.selected = Some(row.unit);
                 copied = Some(row.text.clone());
             }
+        }
+        if let Some(tip) = tooltip {
+            log.tooltip(ui, area, tip);
         }
         if let Some(s) = copied {
             self.copy(s);

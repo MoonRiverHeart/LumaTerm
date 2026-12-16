@@ -8,8 +8,10 @@ mod files;
 mod library;
 mod mono;
 mod motion;
+mod reading;
 mod recordings;
 mod session;
+mod switcher;
 mod telnet;
 mod terminal;
 mod timeline;
@@ -147,8 +149,17 @@ impl Desktop {
             && app.confirm.is_none()
         {
             let letter = ch.to_ascii_lowercase();
-            if shift || cmd {
+            if (shift || cmd) && letter == "p" {
+                app.show_switcher();
+                return Ok(());
+            }
+            if (shift || cmd) && !app.switcher.open {
                 match letter.as_str() {
+                    "f" if app.page == Page::Recordings => {
+                        app.archive.detail = None;
+                        app.editor.focus("record_query");
+                        return Ok(());
+                    }
                     "q" => {
                         app.confirm = Some(Confirm::Quit);
                         return Ok(());
@@ -191,20 +202,31 @@ impl Desktop {
         }
         if ctrl
             && *key == Key::Named(NamedKey::Tab)
+            && !app.switcher.open
             && !app.tabs.is_empty()
             && app.confirm.is_none()
         {
             let n = app.tabs.len();
-            app.active = (if shift {
+            let next = (if shift {
                 app.active + n - 1
             } else {
                 app.active + 1
             }) % n;
-            app.page(Page::Session);
+            app.switch_to(next);
             return Ok(());
         }
         if let Key::Named(name) = key {
             use NamedKey::*;
+            if app.page == Page::Session
+                && !app.switcher.open
+                && app.confirm.is_none()
+                && app.preview.is_none()
+                && app.tabs[app.active].mode == Mode::Logs
+                && (*name == F3 || (*name == Enter && shift && app.editor.focus == "filter"))
+            {
+                app.tabs[app.active].log.find_next(shift);
+                return Ok(());
+            }
             let s = match name {
                 Enter => "\r",
                 Backspace => "\x7f",
@@ -285,7 +307,10 @@ impl Desktop {
                 ..
             } => {
                 if state.is_pressed() {
-                    if self.app.grid.contains(self.app.editor.mouse) && self.app.confirm.is_none() {
+                    if !self.app.switcher.open
+                        && self.app.grid.contains(self.app.editor.mouse)
+                        && self.app.confirm.is_none()
+                    {
                         self.app.select(true);
                     }
                     self.ui.event(Event::Down);
@@ -310,9 +335,17 @@ impl Desktop {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                if let Some(t) = self.app.tabs.get_mut(self.app.active) {
+                    t.log.hover.clear();
+                }
+                self.app.editor.mouse = [-1., -1.];
                 self.ui.event(Event::Leave);
             }
             WindowEvent::Focused(false) => {
+                if let Some(t) = self.app.tabs.get_mut(self.app.active) {
+                    t.log.hover.clear();
+                }
+                self.app.editor.mouse = [-1., -1.];
                 self.mods = ModifiersState::empty();
                 self.app.selecting = false;
                 self.ui.event(Event::Blur);

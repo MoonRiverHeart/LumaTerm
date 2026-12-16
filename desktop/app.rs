@@ -40,6 +40,9 @@ pub struct Form {
     pub reconnect: Option<usize>,
 }
 pub struct App {
+    pub switcher: crate::switcher::Switcher,
+    pub sidebar_capacity: usize,
+    pub reveal_tab: bool,
     pub mono: crate::mono::Mono,
     pub config: Config,
     pub path: Option<PathBuf>,
@@ -77,6 +80,9 @@ pub struct App {
 impl App {
     pub fn new(config: Config, path: Option<PathBuf>, wake: Option<EventLoopProxy<()>>) -> Self {
         Self {
+            switcher: Default::default(),
+            sidebar_capacity: 0,
+            reveal_tab: false,
             archive: path
                 .as_ref()
                 .map(|p| {
@@ -153,8 +159,12 @@ impl App {
         if let Some(message) = self.archive.poll() {
             self.notice(message);
         }
-        for tab in &mut self.tabs {
-            if let Some(msg) = tab.poll() {
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let update = tab.poll();
+            if self.page == Page::Session && idx == self.active && !self.switcher.open {
+                tab.unread = 0;
+            }
+            if let Some(msg) = update {
                 self.toast = Some((msg, Instant::now()));
             }
             if let Some(exit) = tab.parser.callbacks_mut().exit.take()
@@ -171,9 +181,17 @@ impl App {
         }
     }
     pub fn page(&mut self, page: Page) {
+        if page != Page::Session {
+            self.remember_draft();
+        }
+        for t in &mut self.tabs {
+            t.log.hover.clear();
+            t.log.peek = None;
+        }
         if page == Page::Recordings {
             self.archive.show(None, String::new());
         }
+        self.reveal_tab = page == Page::Session;
         self.page = page;
         self.editor.focus("");
         self.query.clear();
@@ -269,7 +287,19 @@ impl App {
         }
     }
     pub fn open(&mut self, p: Profile, secret: Secret, replace: Option<usize>) {
+        self.remember_draft();
         let mut tab = Tab::new(p);
+        if let Some(i) = replace
+            && self.tabs[i].profile.name == tab.profile.name
+        {
+            tab.title = self.tabs[i].title.clone();
+        } else {
+            let mut ordinal = 1;
+            while self.tabs.iter().any(|t| t.title == tab.title) {
+                ordinal += 1;
+                tab.title = format!("{} · {ordinal}", tab.profile.name);
+            }
+        }
         let fp = self
             .config
             .fingerprints
@@ -277,7 +307,7 @@ impl App {
             .cloned();
         tab.start(secret, fp, self.wake.clone());
         if replace.is_none() && self.config.record_output {
-            tab.log.recording = self.archive.record(&tab.profile);
+            tab.log.recording = self.archive.record(&tab.title, tab.profile.protocol);
         }
         if let Some(i) = replace {
             tab.log = std::mem::take(&mut self.tabs[i].log);
@@ -306,6 +336,7 @@ impl App {
     }
     pub fn close(&mut self, i: usize) {
         self.tabs.remove(i);
+        self.reveal_tab = true;
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -448,6 +479,8 @@ impl App {
     }
     pub fn set_mode(&mut self, mode: Mode) {
         let tab = &mut self.tabs[self.active];
+        tab.log.hover.clear();
+        tab.log.peek = None;
         tab.mode = mode;
         self.editor.focus("");
         self.preview = None;
@@ -498,6 +531,7 @@ impl App {
     pub fn raw(&self) -> bool {
         self.page == Page::Session
             && self.confirm.is_none()
+            && !self.switcher.open
             && self.editor.focus.is_empty()
             && self.tabs[self.active].mode == Mode::Screen
             && self.tabs[self.active].status == Status::Live
@@ -507,6 +541,10 @@ impl App {
             if key == "\x1b" {
                 self.confirm = None;
             }
+            return Ok(());
+        }
+        if self.switcher.open {
+            self.switch_key(key);
             return Ok(());
         }
         if self.raw() {
@@ -602,11 +640,11 @@ impl App {
         if key == "\r" {
             match (self.page, id) {
                 (Page::Recordings, "record_query") => {
-                    self.archive.query.offset = 0;
                     self.archive.query.start = None;
                     self.archive.reload();
                 }
                 (Page::Form, _) => self.submit(true)?,
+                (Page::Session, "filter") => self.tabs[self.active].log.find_next(false),
                 (Page::Session, "draft") => self.execute(&self.tabs[self.active].draft.clone())?,
                 (Page::Session, "ai") => self.start_ai()?,
                 (Page::Commands, _) if self.show_template => self.template_save()?,
@@ -624,7 +662,7 @@ impl App {
             "key" => &mut p.key_path,
             "group" => &mut p.group,
             "remote" => &mut p.remote_path,
-            "record_query" => &mut self.archive.query.text,
+            "record_query" => &mut self.archive.search,
             "query" => {
                 self.scroll = 0;
                 &mut self.query
@@ -648,7 +686,7 @@ impl App {
             }
             "filter" => {
                 let log = &mut self.tabs[self.active].log;
-                log.scroll = 0;
+                log.change_filter();
                 &mut log.query
             }
             "left" | "right" => {

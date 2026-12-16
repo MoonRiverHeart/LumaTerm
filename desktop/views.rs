@@ -18,6 +18,8 @@ impl App {
         self.editor.fields.clear();
         if let Some(confirm) = self.confirm {
             self.confirm_view(ui, b, confirm);
+        } else if self.switcher.open {
+            self.draw_switcher(ui, b);
         } else {
             let width = if b.w >= 1080. { 230. } else { 194. };
             self.sidebar(ui, R::new(0., 0., width, b.h));
@@ -31,7 +33,8 @@ impl App {
                 Page::Settings => self.settings(ui, page),
                 _ => self.library(ui, page),
             }
-            if focus == self.editor.focus
+            if !self.switcher.open
+                && focus == self.editor.focus
                 && !focus.is_empty()
                 && !self.editor.fields.contains(&focus)
             {
@@ -89,6 +92,14 @@ impl App {
             (Page::Recordings, "终端归档", "folder"),
             (Page::Settings, "偏好设置", "settings"),
         ];
+        let list = R::new(12., 340., r.w - 24., r.h - 472.);
+        let count = (list.h / 51.) as usize;
+        if self.reveal_tab || count != self.sidebar_capacity {
+            self.reveal_tab = false;
+            self.sidebar_capacity = count;
+            crate::switcher::reveal(&mut self.tab_scroll, self.active, count);
+        }
+        self.tab_scroll = self.tab_scroll.min(self.tabs.len().saturating_sub(count));
         let selected = nav.iter().position(|(page, _, _)| {
             self.page == *page || *page == Page::Home && self.page == Page::Form
         });
@@ -153,11 +164,12 @@ impl App {
             R::new(23., 302., r.w - 60., 30.),
             &format!("会话   {}", self.tabs.len()),
         );
+        if icon_btn(ui, R::new(r.w - 84., 301., 30., 30.), "search") {
+            self.show_switcher();
+        }
         if icon_btn(ui, R::new(r.w - 49., 301., 30., 30.), "plus") {
             self.form(Profile::default(), None);
         }
-        let list = R::new(12., 340., r.w - 24., r.h - 472.);
-        let count = (list.h / 51.) as usize;
         scroll(
             ui,
             list,
@@ -185,14 +197,36 @@ impl App {
                     p.rounded(a, 8., t.soft);
                 }
                 p.circle(a.x + 14., a.cy(), 3.5, c);
+                if !active && tab.unread > 0 {
+                    let n = if tab.unread > 99 {
+                        "99+".into()
+                    } else {
+                        tab.unread.to_string()
+                    };
+                    badge(
+                        p,
+                        R::new(a.right() - 68., a.y + 25., 34., 18.),
+                        &n,
+                        t.accent,
+                        t.surface,
+                    );
+                }
                 p.text(
                     R::new(a.x + 26., a.y + 4., a.w - 59., 21.),
-                    &tab.profile.name,
+                    &tab.title,
                     Text::new(13.5, t.text).bold(),
                 );
                 p.text(
                     R::new(a.x + 26., a.y + 25., a.w - 59., 18.),
-                    tab.profile.protocol.label(),
+                    &format!(
+                        "{}{}",
+                        tab.profile.protocol.label(),
+                        if matches!(tab.status, Status::Closed(_)) {
+                            "   ·   已断开"
+                        } else {
+                            ""
+                        }
+                    ),
                     Text::new(11., t.muted),
                 );
             });
@@ -205,8 +239,7 @@ impl App {
                 }
             }
             if go {
-                self.active = i;
-                self.page(Page::Session);
+                self.switch_to(i);
             }
         }
         if self.tabs.is_empty() {

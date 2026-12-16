@@ -1,0 +1,222 @@
+// Live output, folding, filtering and eviction all change the row count.
+// Keep a stable line ID at the top while reading instead of a distance from
+// the tail. Only explicit navigation should move a paused viewport.
+use crate::terminal::{Journal, Line};
+use regex::{Regex, RegexBuilder};
+use std::collections::{HashSet, VecDeque};
+
+#[derive(Default)]
+pub struct Reading {
+    pub top: Option<u64>,
+    pub hit: Option<u64>,
+    pub step: i32,
+    pub page: i32,
+    pub resume_filter: Option<(String, usize)>,
+    cache: Option<Search>,
+}
+struct Search {
+    query: String,
+    regex: bool,
+    filter: usize,
+    pattern: Result<Option<Regex>, regex::Error>,
+    hits: VecDeque<u64>,
+    scanned: u64,
+}
+pub struct Results {
+    pub rows: Vec<usize>,
+    pub pattern: Option<Regex>,
+    pub hits: Vec<u64>,
+}
+impl Search {
+    fn new(query: &str, regex: bool, filter: usize) -> Self {
+        let pattern = if query.is_empty() {
+            Ok(None)
+        } else {
+            let source = if regex {
+                query.to_owned()
+            } else {
+                regex::escape(query)
+            };
+            RegexBuilder::new(&source)
+                .size_limit(1024 * 1024)
+                .case_insensitive(true)
+                .build()
+                .map(Some)
+        };
+        Self {
+            query: query.into(),
+            regex,
+            filter,
+            pattern,
+            hits: VecDeque::new(),
+            scanned: 0,
+        }
+    }
+    fn update(&mut self, rows: &VecDeque<Line>) -> Result<(), regex::Error> {
+        let pattern = self.pattern.as_ref().map_err(Clone::clone)?;
+        let Some(first) = rows.front() else {
+            return Ok(());
+        };
+        while self.hits.front().is_some_and(|id| *id < first.id) {
+            self.hits.pop_front();
+        }
+        let start = rows.partition_point(|r| r.id <= self.scanned);
+        for row in rows.iter().skip(start) {
+            if (self.filter == 0 || (!row.heading && self.filter == row.level + 1))
+                && pattern.as_ref().is_none_or(|re| re.is_match(&row.text))
+            {
+                self.hits.push_back(row.id);
+            }
+            self.scanned = row.id;
+        }
+        Ok(())
+    }
+}
+impl Journal {
+    pub fn follow(&mut self) {
+        self.read.top = None;
+        self.read.hit = None;
+        self.read.step = 0;
+        self.read.page = 0;
+    }
+    pub fn change_filter(&mut self) {
+        self.follow();
+        self.read.resume_filter = None;
+    }
+    pub fn results(&mut self, only: bool) -> Result<Results, regex::Error> {
+        if self.query.is_empty() && self.filter == 0 {
+            self.read.cache = None;
+            let rows = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.heading || !self.folded.contains(&r.unit))
+                .map(|(i, _)| i)
+                .collect();
+            return Ok(Results {
+                rows,
+                pattern: None,
+                hits: Vec::new(),
+            });
+        }
+        if self.read.cache.as_ref().is_none_or(|s| {
+            s.query != self.query || s.regex != self.regex || s.filter != self.filter
+        }) {
+            self.read.cache = Some(Search::new(&self.query, self.regex, self.filter));
+        }
+        let cache = self.read.cache.as_mut().unwrap();
+        cache.update(&self.rows)?;
+        let hits: Vec<_> = cache.hits.iter().copied().collect();
+        let first = self.rows.front().map_or(0, |r| r.id);
+        let positions = hits.iter().map(|id| (id - first) as usize);
+        let rows = if only {
+            positions.collect()
+        } else {
+            let units: HashSet<_> = positions.map(|i| self.rows[i].unit).collect();
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    units.contains(&r.unit)
+                        && (r.heading || self.filter == 0 || r.level + 1 == self.filter)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        Ok(Results {
+            rows,
+            hits,
+            pattern: cache.pattern.clone()?,
+        })
+    }
+    pub fn find_next(&mut self, reverse: bool) {
+        if !self.query.is_empty() || self.filter > 0 {
+            self.read.step += if reverse { -1 } else { 1 };
+        }
+    }
+    pub fn seek_hit(&mut self, res: &Results, cap: usize) {
+        let step = std::mem::take(&mut self.read.step);
+        if step == 0 || res.hits.is_empty() {
+            return;
+        }
+        let n = res.hits.len() as i64;
+        let origin = self
+            .read
+            .hit
+            .and_then(|id| res.hits.binary_search(&id).ok())
+            .map_or(if step > 0 { -1 } else { 0 }, |i| i as i64);
+        let hit = res.hits[(origin + step as i64).rem_euclid(n) as usize];
+        let pos = res.rows.partition_point(|&i| self.rows[i].id < hit);
+        if let Some(&idx) = res.rows.get(pos) {
+            self.selected = Some(self.rows[idx].unit);
+            self.peek = None;
+            self.reveal = true;
+            self.read.hit = Some(hit);
+            self.read.top = Some(self.rows[res.rows[pos.saturating_sub(cap / 3)]].id);
+        }
+    }
+    pub fn first_row(&mut self, visible: &[usize], cap: usize, delta: isize) -> usize {
+        let max = visible.len().saturating_sub(cap);
+        let top = self.read.top.map_or(max, |id| {
+            visible.partition_point(|&i| self.rows[i].id < id).min(max)
+        });
+        let page = std::mem::take(&mut self.read.page);
+        let step = delta
+            .saturating_add((page as isize).saturating_mul(cap.saturating_sub(1).max(1) as isize));
+        let first = top.saturating_add_signed(step).min(max);
+        if first == max && step > 0 {
+            self.follow();
+        } else if let Some(&idx) = visible.get(first)
+            && (self.read.top.is_some() || first < max)
+        {
+            self.read.top = Some(self.rows[idx].id);
+        }
+        first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filtered_new_output_keeps_the_top_line_until_follow() {
+        let mut j = Journal::default();
+        j.query = "match".into();
+        for i in 0..10 {
+            j.record(format!("match {i}"));
+        }
+        let visible = j.results(true).unwrap().rows;
+        assert_eq!(j.first_row(&visible, 3, -2), 5);
+        j.record("unrelated".into());
+        j.record("match 10".into());
+        let visible = j.results(true).unwrap().rows;
+        assert_eq!(j.first_row(&visible, 3, 0), 5);
+        j.follow();
+        assert_eq!(j.first_row(&visible, 3, 0), 8);
+    }
+    #[test]
+    fn hit_navigation_wraps_and_survives_eviction() {
+        let mut j = Journal::default();
+        j.query = "needle".into();
+        j.command("a");
+        j.record("needle 1".into());
+        j.command("b");
+        j.record("NEEDLE 2".into());
+        let r = j.results(false).unwrap();
+        for (back, id) in [(false, 2), (true, 4), (false, 2)] {
+            j.find_next(back);
+            j.seek_hit(&r, 3);
+            assert_eq!(j.read.hit, Some(id));
+        }
+        for _ in 0..4999 {
+            j.record("noise".into());
+        }
+        j.record("needle 3".into());
+        let r = j.results(true).unwrap();
+        assert_eq!(r.hits, [5004]);
+        assert_eq!(r.rows, [4999]);
+        j.find_next(false);
+        j.seek_hit(&r, 3);
+        assert_eq!(j.read.hit, Some(5004));
+    }
+}

@@ -1,7 +1,7 @@
 // The live VT grid is bounded; persistence never depends on its scrollback.
 // A single writer batches each frame. Independent SQLite readers use WAL
 // snapshots so a full-text scan or export cannot hold up the writer.
-use crate::{config::Profile, terminal::Line};
+use crate::{config::Protocol, terminal::Line};
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OpenFlags, params};
@@ -9,7 +9,11 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -22,7 +26,7 @@ pub struct Query {
     pub session: Option<Id>,
     pub text: String,
     pub headings: bool,
-    pub offset: usize,
+    pub cursor: Option<Id>,
     pub start: Option<Id>,
 }
 pub struct Item {
@@ -79,10 +83,12 @@ pub struct Archive {
     pub title: String,
     pub error: Option<String>,
     pub busy: bool,
-    pub more: bool,
+    pub search: String,
+    pub next: Option<Id>,
+    pub trail: Vec<Id>,
     pub detail: Option<usize>,
     pub detail_scroll: usize,
-    generation: u64,
+    generation: Arc<AtomicU64>,
     worker: Option<Worker>,
 }
 struct Worker {
@@ -169,16 +175,20 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
         let forward = q.start.is_some();
         let direction = if forward { "ASC" } else { "DESC" };
         let filter = if q.headings { "AND heading=1" } else { "" };
-        let sql=format!("SELECT id,time,text,heading,level FROM output WHERE session=? AND id>=?
-            {filter} AND (?3='' OR instr(lower(text),lower(?3))>0) ORDER BY id {direction} LIMIT ?4 OFFSET ?5");
+        // Seek to the extra row of the previous result. New writes cannot
+        // shift a later page, and large page numbers cost no extra scans.
+        let (low, high) = if forward {
+            (q.cursor.or(q.start).unwrap_or(0), Id::MAX)
+        } else {
+            (0, q.cursor.unwrap_or(Id::MAX))
+        };
+        let sql = format!(
+            "SELECT id,time,text,heading,level FROM output
+            WHERE session=?1 AND id BETWEEN ?2 AND ?3 {filter}
+            AND (?4='' OR instr(lower(text),lower(?4))>0) ORDER BY id {direction} LIMIT ?5"
+        );
         let mut stmt = db.prepare(&sql)?;
-        let mut rows = stmt.query(params![
-            id,
-            q.start.unwrap_or(0),
-            q.text,
-            limit,
-            q.offset as i64
-        ])?;
+        let mut rows = stmt.query(params![id, low, high, q.text, limit])?;
         while let Some(row) = rows.next()? {
             let heading = row.get::<_, bool>(3)?;
             let level = row.get::<_, i64>(4)? as usize;
@@ -200,7 +210,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
         if !forward {
             let n = items.len().min(PAGE);
             items[..n].reverse();
-            if q.offset == 0 && !q.headings {
+            if q.cursor.is_none() && !q.headings {
                 let tail = db.query_row("SELECT tail FROM sessions WHERE id=?", [id], |row| {
                     row.get::<_, String>(0)
                 })?;
@@ -221,10 +231,10 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
     } else {
         let mut stmt = db.prepare(
             "SELECT id,started,name,protocol,lines FROM sessions
-            WHERE ?1='' OR instr(lower(name||' '||protocol||' '||started),lower(?1))>0
-            ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            WHERE id<=?3 AND (?1='' OR instr(lower(name||' '||protocol||' '||started),lower(?1))>0)
+            ORDER BY id DESC LIMIT ?2",
         )?;
-        let mut rows = stmt.query(params![q.text, limit, q.offset as i64])?;
+        let mut rows = stmt.query(params![q.text, limit, q.cursor.unwrap_or(Id::MAX)])?;
         while let Some(r) = rows.next()? {
             items.push(Item {
                 id: r.get(0)?,
@@ -286,6 +296,8 @@ impl Archive {
                 let _ = w.send_event(());
             }
         };
+        let generation = Arc::new(AtomicU64::new(0));
+        let latest = generation.clone();
         let handle = thread::spawn(move || {
             for action in actions {
                 let result = match action {
@@ -303,12 +315,22 @@ impl Archive {
                         .map(|_| ())
                         .map_err(Into::into),
                     Action::Read(g, q) => {
+                        if latest.load(Ordering::Relaxed) != g {
+                            continue;
+                        }
+                        let live = latest.clone();
                         let send = send.clone();
                         let path = path.clone();
                         thread::spawn(move || {
                             send(Response::Page(
                                 g,
-                                reader(&path).and_then(|db| page(&db, &q)),
+                                reader(&path).and_then(|mut db| {
+                                    db.progress_handler(
+                                        4096,
+                                        Some(move || live.load(Ordering::Relaxed) != g),
+                                    )?;
+                                    page(&db, &q)
+                                }),
                             ))
                         });
                         Ok(())
@@ -336,6 +358,7 @@ impl Archive {
             }
         });
         Self {
+            generation,
             worker: Some(Worker {
                 tx,
                 rx,
@@ -344,15 +367,15 @@ impl Archive {
             ..Self::default()
         }
     }
-    pub fn record(&self, p: &Profile) -> Option<Recording> {
+    pub fn record(&self, title: &str, protocol: Protocol) -> Option<Recording> {
         let sender = self.worker.as_ref()?.tx.clone();
         let now = Local::now();
         let id = now.timestamp_nanos_opt()?;
         sender
             .send(Action::Add(
                 id,
-                p.name.clone(),
-                p.protocol.label().into(),
+                title.to_owned(),
+                protocol.label().into(),
                 now.format("%Y-%m-%d %H:%M:%S").to_string(),
             ))
             .ok()?;
@@ -364,6 +387,7 @@ impl Archive {
     }
     pub fn show(&mut self, id: Option<Id>, title: String) {
         self.title = title;
+        self.search.clear();
         self.query = Query {
             session: id,
             ..Query::default()
@@ -371,13 +395,52 @@ impl Archive {
         self.reload();
     }
     pub fn reload(&mut self) {
+        self.query.text = self.search.trim().into();
+        self.query.cursor = None;
+        self.trail.clear();
+        self.fetch();
+    }
+    pub fn advance(&mut self) {
+        if self.search.trim() != self.query.text {
+            self.query.start = None;
+            self.reload();
+            return;
+        }
+        let Some(next) = self.next else {
+            return;
+        };
+        let first = if self.query.session.is_some() && self.query.start.is_none() {
+            self.rows.iter().rev().find(|r| r.id != 0)
+        } else {
+            self.rows.first()
+        };
+        if let Some(first) = first {
+            self.trail.push(first.id);
+            self.query.cursor = Some(next);
+            self.fetch();
+        }
+    }
+    pub fn back(&mut self) {
+        if self.search.trim() != self.query.text {
+            self.query.start = None;
+            self.reload();
+            return;
+        }
+        if !self.busy
+            && let Some(previous) = self.trail.pop()
+        {
+            self.query.cursor = Some(previous);
+            self.fetch();
+        }
+    }
+    fn fetch(&mut self) {
         self.detail = None;
-        self.generation += 1;
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.rows.clear();
         self.scroll = 0;
-        self.more = false;
+        self.next = None;
         self.busy = self.worker.as_ref().is_some_and(|w| {
-            w.tx.send(Action::Read(self.generation, self.query.clone()))
+            w.tx.send(Action::Read(generation, self.query.clone()))
                 .is_ok()
         });
     }
@@ -405,14 +468,13 @@ impl Archive {
                     self.error = Some(e.clone());
                     return Some(e);
                 }
-                Response::Page(g, result) if g == self.generation => {
+                Response::Page(g, result) if g == self.generation.load(Ordering::Relaxed) => {
                     self.busy = false;
                     match result {
                         Err(e) => return Some(e.to_string()),
                         Ok(mut rows) => {
                             if rows.last().is_some_and(|r| r.id != 0) && rows.len() > PAGE {
-                                self.more = true;
-                                rows.pop();
+                                self.next = rows.pop().map(|row| row.id);
                             }
                             self.rows = rows;
                             if self.query.session.is_some() && self.query.start.is_none() {
@@ -431,7 +493,7 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::Tab;
+    use crate::{config::Profile, terminal::Tab};
     #[test]
     fn reopen_after_eviction_clear_and_disconnect() {
         let dir = tempfile::tempdir().unwrap();
@@ -441,7 +503,7 @@ mod tests {
         {
             let store = Archive::open(path.clone(), None);
             let mut tab = Tab::new(Profile::local());
-            tab.log.recording = store.record(&tab.profile);
+            tab.log.recording = store.record(&tab.title, tab.profile.protocol);
             id = tab.log.recording.as_ref().unwrap().id;
             tab.log.command("first");
             for n in 0..6200 {
@@ -478,7 +540,8 @@ mod tests {
         assert_eq!(oldest[0].title, "first");
         assert_eq!(oldest.len(), PAGE + 1);
         query.start = None;
-        query.offset = PAGE;
+        let latest = page(&db, &query).unwrap();
+        query.cursor = Some(latest.last().unwrap().id);
         let older = page(&db, &query).unwrap();
         assert_eq!(older[0].title, "line-05801  中文");
         let raw = dir.path().join("out.bin");
@@ -489,5 +552,48 @@ mod tests {
         let text = fs::read_to_string(text).unwrap();
         assert!(text.starts_with("first\nline-00000"));
         assert!(text.ends_with("second\npartial"));
+    }
+
+    #[test]
+    fn seek_pages_do_not_shift_during_live_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let db = init(&path).unwrap();
+        db.execute(
+            "INSERT INTO sessions(id,name,protocol,started) VALUES(1,'test','local','')",
+            [],
+        )
+        .unwrap();
+        let append = |n: i64| {
+            db.execute(
+                "INSERT INTO output(session,time,heading,level,text) VALUES(1,'',0,0,?)",
+                [format!("test {n}")],
+            )
+            .unwrap()
+        };
+        for n in 1..=500 {
+            append(n);
+        }
+        let mut q = Query {
+            session: Some(1),
+            ..Query::default()
+        };
+        let first = page(&db, &q).unwrap();
+        assert_eq!(first[0].id, 301);
+        for n in 501..=545 {
+            append(n);
+        }
+        q.cursor = Some(first[PAGE].id);
+        let next = page(&db, &q).unwrap();
+        assert_eq!(next[0].id, 101);
+        assert_eq!(next[PAGE - 1].id, 300);
+        q.cursor = Some(first[PAGE - 1].id);
+        assert_eq!(page(&db, &q).unwrap()[0].id, 301);
+        q.start = Some(40);
+        q.cursor = None;
+        let older = page(&db, &q).unwrap();
+        assert_eq!(older[0].id, 40);
+        q.cursor = Some(older[PAGE].id);
+        assert_eq!(page(&db, &q).unwrap()[0].id, 240);
     }
 }

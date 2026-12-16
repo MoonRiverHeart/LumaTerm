@@ -1,6 +1,5 @@
 use crate::{
     app::{App, Confirm},
-    archive::PAGE,
     widgets::*,
 };
 use luma_ui::{Text, Ui, mix};
@@ -10,7 +9,7 @@ impl App {
         self.config.record_output ^= true;
         for tab in &mut self.tabs {
             tab.log.recording = if self.config.record_output {
-                self.archive.record(&tab.profile)
+                self.archive.record(&tab.title, tab.profile.protocol)
             } else {
                 None
             };
@@ -106,7 +105,7 @@ impl App {
             ui,
             "record_query",
             R::new(x, bar, r.w - if single { 263. } else { 165. }, 37.),
-            &a.query.text,
+            &a.search,
             if single {
                 "搜索全量文本，按 Enter 查询"
             } else {
@@ -114,13 +113,12 @@ impl App {
             },
         );
         if btn(ui, R::new(end - 156., bar, 73., 37.), "搜索") {
-            a.query.offset = 0;
             a.query.start = None;
             a.reload();
         }
         if btn(ui, R::new(end - 76., bar, 76., 37.), "最新") {
-            a.query.text.clear();
-            a.query.offset = 0;
+            a.search.clear();
+
             a.query.start = None;
             a.query.headings = false;
             a.reload();
@@ -135,7 +133,7 @@ impl App {
         {
             a.query.headings ^= true;
             a.query.start = None;
-            a.query.offset = 0;
+
             a.reload();
         }
         let list = R::new(x, bar + 56., r.w, r.h - 200.);
@@ -162,6 +160,14 @@ impl App {
                 Text::new(14., t.muted).center(),
             );
         }
+        let search = if a.query.text.is_empty() {
+            None
+        } else {
+            regex::RegexBuilder::new(&regex::escape(&a.query.text))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        };
         for (j, item) in a.rows.iter().skip(a.scroll).take(cap).enumerate() {
             let row = R::new(x, list.y + j as f32 * h, r.w - 9., h - 1.);
             if ui.clickable(row, |p, hover, _| {
@@ -188,17 +194,17 @@ impl App {
                         &item.tag,
                         Text::new(11., t.muted),
                     );
-                    p.text(
-                        R::new(x + 153., row.y, row.w - 170., row.h),
-                        &item.title,
-                        Text::new(14., c),
-                    );
+                    let area = R::new(x + 153., row.y, row.w - 170., row.h);
+                    matched_text(p, area, &item.title, Text::new(14., c), search.as_ref(), t);
                 } else {
                     icon(p, "terminal", x + 19., row.cy(), t.muted);
-                    p.text(
+                    matched_text(
+                        p,
                         R::new(x + 48., row.y, row.w - 358., row.h),
                         &item.title,
                         Text::new(15., t.text).bold(),
+                        search.as_ref(),
+                        t,
                     );
                     p.text(
                         R::new(row.right() - 315., row.y, 128., row.h),
@@ -219,8 +225,8 @@ impl App {
                 } else if item.heading && a.query.start != Some(item.id) {
                     a.query.start = Some(item.id);
                     a.query.headings = false;
-                    a.query.text.clear();
-                    a.query.offset = 0;
+                    a.search.clear();
+
                     a.reload();
                 } else {
                     a.detail = Some(a.scroll + j);
@@ -235,7 +241,7 @@ impl App {
             R::new(x, r.bottom() - 34., r.w - 210., 32.),
             &format!(
                 "第 {} 页    ·    {} 条{}",
-                a.query.offset / PAGE + 1,
+                a.trail.len() + 1,
                 a.rows.len(),
                 if forward {
                     "    ·    从所选命令开始"
@@ -244,25 +250,23 @@ impl App {
                 }
             ),
         );
-        if a.query.offset > 0
+        if !a.trail.is_empty()
             && btn(
                 ui,
                 R::new(end - 194., r.bottom() - 36., 93., 36.),
                 if forward { "上一页" } else { "更新记录" },
             )
         {
-            a.query.offset = a.query.offset.saturating_sub(PAGE);
-            a.reload();
+            a.back();
         }
-        if a.more
+        if a.next.is_some()
             && btn(
                 ui,
                 R::new(end - 93., r.bottom() - 36., 93., 36.),
                 if forward { "下一页" } else { "更早记录" },
             )
         {
-            a.query.offset += PAGE;
-            a.reload();
+            a.advance();
         }
     }
 }

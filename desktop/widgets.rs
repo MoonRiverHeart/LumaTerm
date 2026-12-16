@@ -129,6 +129,10 @@ pub fn icon(p: &mut Painter, name: &str, x: f32, y: f32, c: Color) {
         }
     };
     match name {
+        "search" => {
+            frame(p, -7., -7., 11., 11., 5.5);
+            line(p, &[(3., 3.), (8., 8.)]);
+        }
         "logo" => {
             line(p, &[(-8., -6.), (-2., 0.), (-8., 6.)]);
             line(p, &[(1., 6.), (9., 6.)]);
@@ -406,4 +410,64 @@ impl Editor {
             }
         }
     }
+}
+
+/// Reveal the first hit even if it starts beyond the visible column.
+pub fn matched_text(
+    p: &mut Painter,
+    area: R,
+    value: &str,
+    style: Text,
+    pattern: Option<&regex::Regex>,
+    t: Theme,
+) {
+    let Some(re) = pattern else {
+        p.text(area, value, style);
+        return;
+    };
+    let Some(first) = re.find(value) else {
+        p.text(area, value, style);
+        return;
+    };
+    let mut start = 0;
+    let mut r = area;
+    if p.measure(&value[..first.end()], style) > area.w {
+        start = first.start();
+        let mut budget = area.w * 0.20;
+        for (i, ch) in value[..start].char_indices().rev() {
+            budget -= p.measure(ch.encode_utf8(&mut [0; 4]), style);
+            if budget < 0. {
+                break;
+            }
+            start = i;
+        }
+        if start > 0 {
+            p.text(R::new(r.x, r.y, 16., r.h), "…", Text::new(13., t.muted));
+            r.x += 16.;
+            r.w = (r.w - 16.).max(0.);
+        }
+    }
+    let mut x = r.x;
+    let mut from = start;
+    for m in re
+        .find_iter(value)
+        .filter(|m| m.start() >= start && !m.is_empty())
+        .take(80)
+    {
+        x += p.measure(&value[from..m.start()], style);
+        if x >= r.right() {
+            break;
+        }
+        let w = p.measure(m.as_str(), style).min(r.right() - x);
+        if w > 0. {
+            p.rounded(
+                R::new(x, r.y + 2., w, r.h - 4.),
+                2.,
+                mix(t.background, ink(t, GOLD), 0.40),
+            );
+        }
+        from = m.end();
+        x += w;
+    }
+    p.text(r, &value[start..], style);
 }

@@ -26,7 +26,7 @@ directories = "6"
 tempfile = "3"
 chrono = "0.4"
 regex = "1"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 anyhow = "1"
 encoding_rs = "0.8"
 zeroize = "1"
