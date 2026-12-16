@@ -1,5 +1,0 @@
-# Ship the Windows helper without requiring a separately installed Visual C++
-# runtime. Scoped to the local-service crate (Cargo reads .cargo from the
-# current directory), so the Tauri desktop bundle keeps its normal CRT.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]

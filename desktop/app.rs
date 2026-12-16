@@ -1,0 +1,653 @@
+use crate::{
+    config::{self, Auth, Config, Entry, Profile, Protocol},
+    session::Secret,
+    terminal::{Mode, Status, Tab},
+    widgets::{Editor, R, copy},
+};
+use anyhow::{Context, Result, ensure};
+use std::{path::PathBuf, time::Instant};
+use winit::event_loop::EventLoopProxy;
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Page {
+    Home,
+    Form,
+    Session,
+    Commands,
+    History,
+    Staging,
+    Settings,
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Confirm {
+    Close(usize),
+    Delete(usize),
+    Clear,
+    Quit,
+    Forget,
+    ForgetKey(usize),
+    Import,
+}
+#[derive(Default)]
+pub struct Form {
+    pub profile: Profile,
+    pub secret: Secret,
+    pub port: String,
+    pub index: Option<usize>,
+    pub reconnect: Option<usize>,
+}
+pub struct App {
+    pub mono: crate::mono::Mono,
+    pub config: Config,
+    pub path: Option<PathBuf>,
+    pub wake: Option<EventLoopProxy<()>>,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub page: Page,
+    pub editor: Editor,
+    pub form: Form,
+    pub query: String,
+    pub scroll: usize,
+    pub tab_scroll: usize,
+    pub template: Entry,
+    pub edit_template: Option<usize>,
+    pub show_template: bool,
+    pub toast: Option<(String, Instant)>,
+    pub confirm: Option<Confirm>,
+    pub quit: bool,
+    pub ai_panel: bool,
+    pub preference: String,
+    pub grid: R,
+    pub selecting: bool,
+    pub key_port: String,
+    pub timeout: String,
+    pub detail: Option<usize>,
+    pub detail_scroll: usize,
+    pub pin_history: bool,
+    pub history_scroll: usize,
+    pub history_query: String,
+    pub dirty: bool,
+}
+
+impl App {
+    pub fn new(config: Config, path: Option<PathBuf>, wake: Option<EventLoopProxy<()>>) -> Self {
+        Self {
+            mono: Default::default(),
+            key_port: config.default_port.to_string(),
+            timeout: config.ai_timeout.to_string(),
+            config,
+            path,
+            wake,
+            tabs: vec![],
+            active: 0,
+            page: Page::Home,
+            editor: Editor::default(),
+            form: Form::default(),
+            query: String::new(),
+            scroll: 0,
+            tab_scroll: 0,
+            template: Entry::default(),
+            edit_template: None,
+            show_template: false,
+            toast: None,
+            confirm: None,
+            quit: false,
+            ai_panel: false,
+            preference: String::new(),
+            grid: R::default(),
+            selecting: false,
+            detail: None,
+            detail_scroll: 0,
+            pin_history: false,
+            history_scroll: 0,
+            history_query: String::new(),
+            dirty: false,
+        }
+    }
+    pub fn load(wake: EventLoopProxy<()>) -> Self {
+        let result = config::path().and_then(|path| Ok((Config::load(&path)?, path)));
+        match result {
+            Ok((cfg, path)) => Self::new(cfg, Some(path), Some(wake)),
+            Err(e) => {
+                let mut app = Self::new(Config::default(), None, Some(wake));
+                app.notice(format!("配置读取失败，已暂停自动保存 · {e}"));
+                app
+            }
+        }
+    }
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+    pub fn check(&mut self, r: Result<()>) {
+        if let Err(e) = r {
+            self.notice(format!("{e:#}"));
+        }
+    }
+    pub fn save(&mut self) {
+        self.dirty = true;
+    }
+    pub fn flush(&mut self) {
+        if std::mem::take(&mut self.dirty)
+            && let Some(path) = &self.path
+            && let Err(e) = self.config.save(path, false)
+        {
+            self.notice(format!("未保存 · {e}"));
+        }
+    }
+    pub fn poll(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(msg) = tab.poll() {
+                self.toast = Some((msg, Instant::now()));
+            }
+            if let Some(exit) = tab.parser.callbacks_mut().exit.take()
+                && let Some((time, at)) = tab.running.take()
+                && let Some(entry) =
+                    self.config.history.iter_mut().find(|e| {
+                        e.time == time && e.host == tab.profile.name && e.exit_code.is_none()
+                    })
+            {
+                entry.exit_code = Some(exit);
+                entry.duration = format!("{:.2}s", at.elapsed().as_secs_f64());
+                self.dirty = true;
+            }
+        }
+    }
+    pub fn page(&mut self, page: Page) {
+        self.page = page;
+        self.editor.focus("");
+        self.query.clear();
+        self.scroll = 0;
+        self.detail = None;
+        self.show_template = false;
+        self.ai_panel = false;
+        self.grid = R::default();
+        self.selecting = false;
+        self.confirm = None;
+        if page != Page::Form {
+            self.form = Form::default();
+        }
+    }
+    pub fn form(&mut self, p: Profile, index: Option<usize>) {
+        self.page(Page::Form);
+        let port = if p.port == 0 {
+            if p.protocol == Protocol::Ssh {
+                self.config.default_port
+            } else {
+                23
+            }
+        } else {
+            p.port
+        };
+        self.form = Form {
+            profile: p,
+            index,
+            port: port.to_string(),
+            ..Form::default()
+        };
+        self.editor.focus(
+            if index.is_some()
+                && self.form.profile.protocol == Protocol::Ssh
+                && self.form.profile.auth != Auth::Agent
+            {
+                "secret"
+            } else {
+                "host"
+            },
+        );
+    }
+    pub fn submit(&mut self, open: bool) -> Result<()> {
+        let mut p = self.form.profile.clone();
+        p.port = if self.form.port.trim().is_empty() {
+            0
+        } else {
+            self.form
+                .port
+                .trim()
+                .parse()
+                .context("端口应为 0 到 65535 的整数")?
+        };
+        p.normalize()?;
+        if let Some(index) = self.form.index {
+            let old = &self.config.connections[index];
+            if old.remember && (!p.remember || old.account() != p.account()) {
+                forget(old)?;
+            }
+            self.config.connections[index] = p.clone();
+        } else if self.form.reconnect.is_none() {
+            self.config.connections.push(p.clone());
+        }
+        self.save();
+        if open {
+            let secret = std::mem::take(&mut self.form.secret);
+            self.open(p, secret, self.form.reconnect);
+        } else {
+            self.page(Page::Home);
+        }
+        Ok(())
+    }
+    pub fn connect_profile(&mut self, index: usize) {
+        let p = self.config.connections[index].clone();
+        if p.protocol == Protocol::Ssh && p.auth != Auth::Agent && !p.remember {
+            self.form(p, Some(index));
+        } else {
+            self.open(p, Secret::default(), None);
+        }
+    }
+    pub fn open(&mut self, p: Profile, secret: Secret, replace: Option<usize>) {
+        let mut tab = Tab::new(p);
+        let fp = self
+            .config
+            .fingerprints
+            .get(&tab.profile.endpoint())
+            .cloned();
+        tab.start(secret, fp, self.wake.clone());
+        if let Some(i) = replace {
+            tab.log = std::mem::take(&mut self.tabs[i].log);
+            tab.log.command("重新连接");
+            self.tabs[i] = tab;
+            self.active = i;
+        } else {
+            self.active = self.tabs.len();
+            self.tabs.push(tab);
+        }
+        self.tab_scroll = self.active.saturating_sub(4);
+        self.page(Page::Session);
+    }
+    pub fn local(&mut self) {
+        self.open(Profile::local(), Secret::default(), None);
+    }
+    pub fn reconnect(&mut self) {
+        let p = self.tabs[self.active].profile.clone();
+        if p.protocol == Protocol::Ssh && p.auth != Auth::Agent {
+            let idx = self.config.connections.iter().position(|v| *v == p);
+            self.form(p, idx);
+            self.form.reconnect = Some(self.active);
+        } else {
+            self.open(p, Secret::default(), Some(self.active));
+        }
+    }
+    pub fn close(&mut self, i: usize) {
+        self.tabs.remove(i);
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        if self.page == Page::Session && self.tabs.is_empty() {
+            self.page(Page::Home);
+        }
+        if self.page == Page::Form
+            && let Some(idx) = self.form.reconnect
+        {
+            if i == idx {
+                self.form.reconnect = None;
+            } else if i < idx {
+                self.form.reconnect = Some(idx - 1);
+            }
+        }
+        self.editor.focus("");
+        self.ai_panel = false;
+    }
+    pub fn confirm(&mut self, action: Confirm) -> Result<()> {
+        self.confirm = None;
+        match action {
+            Confirm::Quit => self.quit = true,
+            Confirm::Close(i) => self.close(i),
+            Confirm::Delete(i) => {
+                let p = &self.config.connections[i];
+                if p.remember {
+                    forget(p)?;
+                }
+                self.config.connections.remove(i);
+                self.page(Page::Home);
+            }
+            Confirm::Clear => match self.page {
+                Page::History => self.config.history.retain(|v| v.pinned),
+                Page::Staging => self.config.staging.clear(),
+                _ => {}
+            },
+            Confirm::Forget => {
+                for p in &mut self.config.connections {
+                    if p.remember {
+                        forget(p)?;
+                        p.remember = false;
+                    }
+                }
+            }
+            Confirm::ForgetKey(i) => {
+                self.config
+                    .fingerprints
+                    .remove(&self.config.connections[i].endpoint());
+            }
+            Confirm::Import => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    let bytes = std::fs::read(path)?;
+                    let mut next = Config {
+                        fingerprints: self.config.fingerprints.clone(),
+                        dsh: self.config.dsh.clone(),
+                        ..Config::default()
+                    };
+                    next.import(&bytes)?;
+                    for p in self.config.connections.iter().filter(|p| p.remember) {
+                        forget(p)?;
+                    }
+                    self.config = next;
+                    self.key_port = self.config.default_port.to_string();
+                    self.timeout = self.config.ai_timeout.to_string();
+                    self.page(Page::Home);
+                    self.notice("已导入个人配置");
+                }
+            }
+        }
+        self.save();
+        Ok(())
+    }
+    pub fn execute(&mut self, cmd: &str) -> Result<()> {
+        let entry = self
+            .tabs
+            .get_mut(self.active)
+            .context("请先打开终端")?
+            .execute(cmd)?;
+        if self.config.history_enabled && !cmd.starts_with(' ') {
+            self.config.history.insert(0, entry);
+            self.config.history.truncate(2000);
+            self.save();
+        }
+        self.editor.focus("draft");
+        Ok(())
+    }
+    pub fn choices(&self) -> Vec<String> {
+        let tab = &self.tabs[self.active];
+        let q = tab
+            .draft_backup
+            .as_ref()
+            .unwrap_or(&tab.draft)
+            .to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.config
+            .history
+            .iter()
+            .chain(&self.config.commands)
+            .filter(|e| e.command.to_lowercase().contains(&q) || e.name.to_lowercase().contains(&q))
+            .filter(|e| seen.insert(&e.command))
+            .take(200)
+            .map(|e| e.command.clone())
+            .collect()
+    }
+    pub fn template_save(&mut self) -> Result<()> {
+        ensure!(!self.template.command.trim().is_empty(), "请输入命令");
+        if self.template.name.trim().is_empty() {
+            self.template.name = self.template.command.clone();
+        }
+        let item = std::mem::take(&mut self.template);
+        if let Some(i) = self.edit_template.take() {
+            self.config.commands[i] = item;
+        } else {
+            self.config.commands.insert(0, item);
+        }
+        self.show_template = false;
+        self.editor.focus("");
+        self.save();
+        Ok(())
+    }
+    pub fn set_mode(&mut self, mode: Mode) {
+        let tab = &mut self.tabs[self.active];
+        tab.mode = mode;
+        self.editor.focus("");
+        self.ai_panel = false;
+        self.grid = R::default();
+        if mode == Mode::Files && !tab.files.started {
+            tab.files.started = true;
+            let remote = if tab.profile.remote_path.is_empty() {
+                ".".into()
+            } else {
+                tab.profile.remote_path.clone().into()
+            };
+            tab.files.panes[0].path = config::home();
+            tab.files.panes[1].path = remote;
+            for i in 0..2 {
+                let _ = tab.request(crate::files::Request::List(
+                    i == 1,
+                    tab.files.panes[i].path.clone(),
+                ));
+            }
+        }
+    }
+    pub fn copy(&mut self, s: String) {
+        match copy(&mut self.editor.clipboard, s) {
+            Ok(_) => self.notice("已复制"),
+            Err(e) => self.notice(e.to_string()),
+        }
+    }
+    pub fn paste(&mut self) -> Result<()> {
+        if self.editor.clipboard.is_none() {
+            self.editor.clipboard = Some(arboard::Clipboard::new()?);
+        }
+        let s = self.editor.clipboard.as_mut().unwrap().get_text()?;
+        if self.raw() {
+            ensure!(s.len() <= 1024 * 1024, "剪贴板文本超过 1 MiB");
+            let tab = &mut self.tabs[self.active];
+            ensure!(!s.contains(['\x1b', '\0']), "已拦截包含控制序列的粘贴");
+            if tab.parser.screen().bracketed_paste() {
+                tab.write(tab.encode(&format!("\x1b[200~{s}\x1b[201~")))?;
+            } else {
+                ensure!(!s.contains(['\r', '\n']), "当前终端不支持安全的多行粘贴");
+                tab.write(tab.encode(&s))?;
+            }
+        } else {
+            self.key(&s.replace(['\r', '\n', '\t'], " "))?;
+        }
+        Ok(())
+    }
+    pub fn raw(&self) -> bool {
+        self.page == Page::Session
+            && self.confirm.is_none()
+            && self.editor.focus.is_empty()
+            && self.tabs[self.active].mode == Mode::Screen
+            && self.tabs[self.active].status == Status::Live
+    }
+    pub fn key(&mut self, key: &str) -> Result<()> {
+        if self.confirm.is_some() {
+            if key == "\x1b" {
+                self.confirm = None;
+            }
+            return Ok(());
+        }
+        if self.raw() {
+            let t = &mut self.tabs[self.active];
+            let mut bytes = t.encode(key);
+            if t.parser.screen().application_cursor()
+                && matches!(
+                    key,
+                    "\x1b[A" | "\x1b[B" | "\x1b[C" | "\x1b[D" | "\x1b[H" | "\x1b[F"
+                )
+            {
+                bytes[1] = b'O';
+            }
+            return t.write(bytes);
+        }
+        if key == "\x1b" {
+            if self.ai_panel {
+                self.ai_panel = false;
+            } else if self.show_template {
+                self.show_template = false;
+            } else if self.detail.is_some() {
+                self.detail = None;
+            } else if self.page == Page::Form {
+                self.page(Page::Home);
+            } else if self.editor.focus.is_empty() && self.page == Page::Session {
+                self.set_mode(Mode::Screen);
+            }
+            self.editor.focus("");
+            return Ok(());
+        }
+        let id = self.editor.focus;
+        if id == "draft" && matches!(key, "\x1b[A" | "\x1b[B" | "\t") {
+            let items = self.choices();
+            let tab = &mut self.tabs[self.active];
+            if !items.is_empty() {
+                let next = if key == "\x1b[B" {
+                    tab.suggest.and_then(|i| i.checked_sub(1))
+                } else if key == "\t" {
+                    Some(tab.suggest.unwrap_or(0))
+                } else {
+                    Some(tab.suggest.map_or(0, |i| (i + 1).min(items.len() - 1)))
+                };
+                if let Some(index) = next {
+                    tab.draft_backup.get_or_insert_with(|| tab.draft.clone());
+                    tab.draft = items[index].clone();
+                } else if let Some(old) = tab.draft_backup.take() {
+                    tab.draft = old;
+                }
+                tab.suggest = next;
+                if key == "\t" {
+                    tab.suggest = None;
+                    tab.draft_backup = None;
+                }
+                self.editor.focus("draft");
+            }
+            return Ok(());
+        }
+        if matches!(key, "\t" | "\x1b[Z") {
+            self.editor.cycle(key != "\t");
+            return Ok(());
+        }
+        if key == "\r" {
+            match (self.page, id) {
+                (Page::Form, _) => self.submit(true)?,
+                (Page::Session, "draft") => self.execute(&self.tabs[self.active].draft.clone())?,
+                (Page::Session, "ai") => self.start_ai()?,
+                (Page::Commands, _) if self.show_template => self.template_save()?,
+                _ => self.editor.focus(""),
+            }
+            return Ok(());
+        }
+        let p = &mut self.form.profile;
+        let target = match id {
+            "name" => &mut p.name,
+            "host" => &mut p.host,
+            "port" => &mut self.form.port,
+            "user" => &mut p.username,
+            "secret" => &mut *self.form.secret,
+            "key" => &mut p.key_path,
+            "group" => &mut p.group,
+            "remote" => &mut p.remote_path,
+            "query" => {
+                self.scroll = 0;
+                &mut self.query
+            }
+            "title" => &mut self.template.name,
+            "cmd" => &mut self.template.command,
+            "category" => &mut self.template.group,
+            "default_port" => &mut self.key_port,
+            "timeout" => &mut self.timeout,
+            "dsh" => &mut self.config.dsh,
+            "pin" => {
+                self.history_scroll = 0;
+                &mut self.history_query
+            }
+            "ai" => &mut self.preference,
+            "draft" => {
+                let tab = &mut self.tabs[self.active];
+                tab.suggest = None;
+                tab.draft_backup = None;
+                &mut tab.draft
+            }
+            "filter" => {
+                let log = &mut self.tabs[self.active].log;
+                log.scroll = 0;
+                &mut log.query
+            }
+            "left" | "right" => {
+                let pane = &mut self.tabs[self.active].files.panes[(id == "right") as usize];
+                pane.scroll = 0;
+                &mut pane.query
+            }
+            _ => return Ok(()),
+        };
+        self.editor.edit(target, key);
+        if self.page == Page::Settings {
+            self.config.default_port = self.key_port.parse().unwrap_or(22);
+            self.config.ai_timeout = self.timeout.parse::<u64>().unwrap_or(300).clamp(20, 900);
+            self.save();
+        }
+        Ok(())
+    }
+    pub fn start_ai(&mut self) -> Result<()> {
+        ensure!(self.config.ai_enabled, "请先在设置中启用 DSH");
+        let log = &mut self.tabs[self.active].log;
+        let lines = log.source();
+        log.ai = Some(crate::ai::start(
+            self.config.dsh.clone(),
+            self.config.ai_timeout,
+            &self.preference,
+            lines,
+            self.wake.clone(),
+        )?);
+        self.editor.focus("");
+        self.ai_panel = false;
+        Ok(())
+    }
+}
+fn forget(p: &Profile) -> Result<()> {
+    match p.keyring()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_ui::{Context, Event, Pixmap};
+    #[test]
+    fn navigation_and_ime_on_native_form() {
+        let mut app = App::new(Config::default(), None, None);
+        let mut ui = Context::default();
+        let mut image = Pixmap::new(1180, 768).unwrap();
+        ui.render(&mut image, 1., |ui| app.view(ui));
+        for e in [Event::Move(390., 157.), Event::Down, Event::Up] {
+            ui.event(e);
+        }
+        for _ in 0..2 {
+            ui.render(&mut image, 1., |ui| app.view(ui));
+        }
+        assert!(app.page == Page::Form);
+        assert_eq!(app.editor.focus, "host");
+        app.key("example.org").unwrap();
+        app.key("\t").unwrap();
+        app.key("\t").unwrap();
+        app.key("测试").unwrap();
+        app.key("\x1b[D").unwrap();
+        app.key("界").unwrap();
+        assert_eq!(app.form.profile.name, "测界试");
+        app.form.profile.username = "test".into();
+        app.key("\t").unwrap();
+        app.editor.focus("secret");
+        app.key("testSecret").unwrap();
+        app.submit(false).unwrap();
+        let saved = serde_json::to_string(&app.config).unwrap();
+        assert!(saved.contains("example.org") && !saved.contains("testSecret"));
+    }
+    #[test]
+    fn history_recalls_then_restores_draft_and_tabs_are_independent() {
+        let mut app = App::new(Config::default(), None, None);
+        app.tabs = vec![Tab::new(Profile::local()), Tab::new(Profile::local())];
+        app.page(Page::Session);
+        app.editor.focus("draft");
+        app.config.history.push(Entry {
+            command: "echo first".into(),
+            ..Entry::default()
+        });
+        app.key("fir").unwrap();
+        app.key("\x1b[A").unwrap();
+        assert_eq!(app.tabs[0].draft, "echo first");
+        app.key("\x1b[B").unwrap();
+        assert_eq!(app.tabs[0].draft, "fir");
+        assert!(app.tabs[1].draft.is_empty());
+        app.close(0);
+        app.close(0);
+        assert!(app.page == Page::Home);
+    }
+}
