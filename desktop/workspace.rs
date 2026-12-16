@@ -50,9 +50,11 @@ impl App {
         };
         let mut index = tab.mode as usize;
         let mw = 82. * modes.len() as f32;
-        if ui.at(R::new(r.right() - mw - 120., r.y + 16., mw, 40.), |ui| {
-            ui.segmented(modes, &mut index)
-        }) {
+        if !matches!(tab.status, Status::Verify(_) | Status::Connecting)
+            && ui.at(R::new(r.right() - mw - 120., r.y + 16., mw, 40.), |ui| {
+                ui.segmented(modes, &mut index)
+            })
+        {
             self.set_mode([Mode::Screen, Mode::Logs, Mode::Files][index]);
             return;
         }
@@ -70,7 +72,11 @@ impl App {
             R::new(r.right() - 102., r.y + 18., 82., 36.),
             if live { "断开" } else { "取消" },
         ) {
-            self.confirm = Some(Confirm::Close(i));
+            self.confirm = Some(if live {
+                Confirm::Disconnect(i)
+            } else {
+                Confirm::Close(i)
+            });
             return;
         }
         rule(ui, R::new(r.x, r.y + 73., r.w, 1.));
@@ -161,7 +167,7 @@ impl App {
         } else {
             self.logs(ui, inner);
         }
-        if self.page != Page::Session {
+        if self.page != Page::Session || self.preview.is_some() {
             return;
         }
         self.command_bar(ui, R::new(body.x, body.bottom() - 70., body.w, 70.));
@@ -333,7 +339,7 @@ impl App {
         ((size * 0.63).round(), size + self.config.spacing as f32)
     }
     pub fn select(&mut self, down: bool) {
-        if self.page != Page::Session {
+        if self.page != Page::Session || self.preview.is_some() {
             return;
         }
         let (cw, ch) = self.cell();
@@ -462,7 +468,95 @@ impl App {
             tab.parser.screen_mut().set_scrollback(0);
         }
     }
+    fn preview_view(&mut self, ui: &mut Ui, r: R) {
+        let t = ui.theme;
+        let Some(lines) = &self.preview else {
+            return;
+        };
+        panel(ui, r);
+        let a = r.inset(16.);
+        bold(
+            ui,
+            R::new(a.x, a.y, a.w, 26.),
+            &format!("AI 美化   ·   预览 {} 行输出", lines.len()),
+            16.,
+            t.text,
+        );
+        sub(
+            ui,
+            R::new(a.x, a.y + 32., a.w, 25.),
+            "仅发送下方内容和排版要求给 DSH，后续输出不会加入。",
+        );
+        let list = R::new(a.x, a.y + 70., a.w, a.h - 130.);
+        fill(ui, list, 8., t.background);
+        let rows: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, line))| {
+                crate::library::wrap(line, ((list.w - 82.) / 14.) as usize)
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(n, value)| {
+                        (
+                            if n == 0 {
+                                (i + 1).to_string()
+                            } else {
+                                String::new()
+                            },
+                            value,
+                        )
+                    })
+            })
+            .collect();
+        let cap = ((list.h - 16.) / 22.) as usize;
+        scroll(
+            ui,
+            list,
+            &mut self.preview_scroll,
+            rows.len(),
+            cap,
+            self.editor.mouse,
+        );
+        for (row, (num, content)) in rows.iter().skip(self.preview_scroll).take(cap).enumerate() {
+            let y = list.y + 8. + row as f32 * 22.;
+            sub(ui, R::new(list.x + 10., y, 42., 22.), num);
+            text(
+                ui,
+                R::new(list.x + 58., y, list.w - 70., 22.),
+                content,
+                13.,
+                t.text,
+            );
+        }
+        self.editor.field(
+            ui,
+            "ai",
+            R::new(a.x, a.bottom() - 40., a.w - 173., 38.),
+            &self.preference,
+            "排版要求（可选），如突出错误、对齐键值",
+        );
+        if ghost(
+            ui,
+            R::new(a.right() - 164., a.bottom() - 40., 56., 38.),
+            "取消",
+        ) {
+            self.preview = None;
+            self.editor.focus("");
+        }
+        if primary(
+            ui,
+            R::new(a.right() - 102., a.bottom() - 40., 102., 38.),
+            "发送美化",
+        ) {
+            let result = self.start_ai();
+            self.check(result);
+        }
+    }
     fn logs(&mut self, ui: &mut Ui, r: R) {
+        if self.preview.is_some() {
+            self.preview_view(ui, r);
+            return;
+        }
         let t = ui.theme;
         let log = &mut self.tabs[self.active].log;
         let x = r.x;
@@ -557,8 +651,15 @@ impl App {
                 self.notice("请先开启 DSH 美化，再返回该会话");
                 return;
             } else {
-                self.ai_panel ^= true;
-                self.editor.focus(if self.ai_panel { "ai" } else { "" });
+                match log.preview(&visible) {
+                    Ok(lines) => {
+                        self.preview = Some(lines);
+                        self.preview_scroll = 0;
+                        self.editor.focus("ai");
+                    }
+                    Err(e) => self.notice(e.to_string()),
+                }
+                return;
             }
         }
         if btn(ui, R::new(x + 100., y, 65., 32.), "暂存") {
@@ -632,39 +733,7 @@ impl App {
             log.reset();
             return;
         }
-        let mut area = R::new(x, y + 43., r.w, r.h - 87.);
-        if self.ai_panel {
-            let lines = log.source();
-            let box_r = R::new(x, area.y, r.w, 94.);
-            panel(ui, box_r);
-            sub(
-                ui,
-                R::new(x + 12., area.y + 6., r.w - 24., 30.),
-                &format!(
-                    "将向 DSH 发送「{}」的 {} 行原文，请先核对敏感信息。",
-                    log.title(),
-                    lines.len()
-                ),
-            );
-            self.editor.field(
-                ui,
-                "ai",
-                R::new(x + 12., area.y + 43., r.w - 183., 36.),
-                &self.preference,
-                "排版要求（可选），如突出错误、对齐键值",
-            );
-            if ghost(ui, R::new(end - 163., area.y + 43., 57., 36.), "取消") {
-                self.ai_panel = false;
-                self.editor.focus("");
-            }
-            if primary(ui, R::new(end - 102., area.y + 43., 90., 36.), "发送美化") {
-                let result = self.start_ai();
-                self.check(result);
-                return;
-            }
-            area.y += 104.;
-            area.h -= 104.;
-        }
+        let area = R::new(x, y + 43., r.w, r.h - 87.);
         let fs = self.config.font_size as f32;
         let h = fs + self.config.spacing as f32 + 5.;
         let cap = (area.h / h) as usize;

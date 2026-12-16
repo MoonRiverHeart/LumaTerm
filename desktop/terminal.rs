@@ -106,6 +106,25 @@ impl Journal {
             .map(|r| (r.id, r.text.clone()))
             .collect()
     }
+    pub fn preview(&self, visible: &[usize]) -> Result<Vec<(u64, String)>> {
+        let unit = self.selected.unwrap_or(self.unit);
+        let mut lines = Vec::new();
+        let mut bytes = 0;
+        for &idx in visible {
+            let r = &self.rows[idx];
+            if r.unit != unit || r.heading || r.text.trim().is_empty() {
+                continue;
+            }
+            bytes += r.text.len();
+            ensure!(
+                lines.len() < 500 && bytes <= 65536,
+                "超过 500 行或 64 KiB，请筛选并开启仅匹配行"
+            );
+            lines.push((r.id, r.text.clone()));
+        }
+        ensure!(!lines.is_empty(), "请先展开命令并选择有输出的行");
+        Ok(lines)
+    }
     pub fn title(&self) -> String {
         self.rows
             .iter()
@@ -311,6 +330,11 @@ impl Tab {
         );
         Ok(())
     }
+    pub fn disconnect(&mut self) {
+        self.link = None;
+        self.status = Status::Closed("已断开".into());
+        self.files = Browser::default();
+    }
     pub fn write(&mut self, data: Vec<u8>) -> Result<()> {
         self.parser.screen_mut().set_scrollback(0);
         self.selection = None;
@@ -500,5 +524,25 @@ mod tests {
         assert_eq!(j.visible(false, None), vec![0, 3]);
         j.query = "[".into();
         assert!(j.pattern().is_err());
+    }
+
+    #[test]
+    fn ai_snapshot_is_bound_to_the_filtered_unit_and_is_immutable() {
+        let mut log = Journal::default();
+        log.command("first");
+        log.record("WARN old".into());
+        log.command("second");
+        log.record("hidden".into());
+        log.record("WARN matching".into());
+        log.query = "warn".into();
+        let ids = log.visible(true, log.pattern().unwrap().as_ref());
+        let frozen = log.preview(&ids).unwrap();
+        log.record("WARN arrived after confirmation".into());
+        assert_eq!(frozen, vec![(5, "WARN matching".to_string())]);
+        log.selected = Some(1);
+        assert_eq!(
+            log.preview(&ids).unwrap(),
+            vec![(2, "WARN old".to_string())]
+        );
     }
 }

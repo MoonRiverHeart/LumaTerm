@@ -618,6 +618,7 @@ impl App {
         let a = R::new(b.cx() - 246., b.cy() - 100., 492., 200.);
         panel(ui, a);
         let (label, msg) = match action {
+            Confirm::Disconnect(_) => ("断开连接", "将保留当前终端画面和日志，可以稍后重新连接。"),
             Confirm::Close(_) => ("关闭会话", "正在运行的命令和传输将中止。"),
             Confirm::Delete(_) => ("删除连接", "将移除连接和记住的密码，已打开的会话不受影响。"),
             Confirm::Quit => ("退出 LumaTerm", "所有会话将断开，未完成的操作会中止。"),

@@ -21,6 +21,7 @@ pub enum Page {
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Confirm {
     Close(usize),
+    Disconnect(usize),
     Delete(usize),
     Clear,
     Quit,
@@ -55,7 +56,8 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     pub confirm: Option<Confirm>,
     pub quit: bool,
-    pub ai_panel: bool,
+    pub preview: Option<Vec<(u64, String)>>,
+    pub preview_scroll: usize,
     pub preference: String,
     pub grid: R,
     pub selecting: bool,
@@ -92,7 +94,8 @@ impl App {
             toast: None,
             confirm: None,
             quit: false,
-            ai_panel: false,
+            preview: None,
+            preview_scroll: 0,
             preference: String::new(),
             grid: R::default(),
             selecting: false,
@@ -159,7 +162,7 @@ impl App {
         self.scroll = 0;
         self.detail = None;
         self.show_template = false;
-        self.ai_panel = false;
+        self.preview = None;
         self.grid = R::default();
         self.selecting = false;
         self.confirm = None;
@@ -284,13 +287,17 @@ impl App {
             }
         }
         self.editor.focus("");
-        self.ai_panel = false;
+        self.preview = None;
     }
     pub fn confirm(&mut self, action: Confirm) -> Result<()> {
         self.confirm = None;
         match action {
             Confirm::Quit => self.quit = true,
             Confirm::Close(i) => self.close(i),
+            Confirm::Disconnect(i) => {
+                self.tabs[i].disconnect();
+                self.set_mode(Mode::Screen);
+            }
             Confirm::Delete(i) => {
                 let p = &self.config.connections[i];
                 if p.remember {
@@ -395,7 +402,7 @@ impl App {
         let tab = &mut self.tabs[self.active];
         tab.mode = mode;
         self.editor.focus("");
-        self.ai_panel = false;
+        self.preview = None;
         self.grid = R::default();
         if mode == Mode::Files && !tab.files.started {
             tab.files.started = true;
@@ -468,8 +475,8 @@ impl App {
             return t.write(bytes);
         }
         if key == "\x1b" {
-            if self.ai_panel {
-                self.ai_panel = false;
+            if self.preview.is_some() {
+                self.preview = None;
             } else if self.show_template {
                 self.show_template = false;
             } else if self.detail.is_some() {
@@ -484,13 +491,24 @@ impl App {
         }
         let id = self.editor.focus;
         if id == "draft" && matches!(key, "\x1b[A" | "\x1b[B" | "\t") {
-            let items = self.choices();
+            let mut items = self.choices();
+            if items.is_empty() && key != "\t" {
+                items = self
+                    .config
+                    .history
+                    .iter()
+                    .take(200)
+                    .map(|e| e.command.clone())
+                    .collect();
+            }
             let tab = &mut self.tabs[self.active];
             if !items.is_empty() {
                 let next = if key == "\x1b[B" {
-                    tab.suggest.and_then(|i| i.checked_sub(1))
+                    tab.suggest
+                        .and_then(|i| i.checked_sub(1))
+                        .map(|i| i.min(items.len() - 1))
                 } else if key == "\t" {
-                    Some(tab.suggest.unwrap_or(0))
+                    Some(tab.suggest.unwrap_or(0).min(items.len() - 1))
                 } else {
                     Some(tab.suggest.map_or(0, |i| (i + 1).min(items.len() - 1)))
                 };
@@ -577,7 +595,17 @@ impl App {
     pub fn start_ai(&mut self) -> Result<()> {
         ensure!(self.config.ai_enabled, "请先在设置中启用 DSH");
         let log = &mut self.tabs[self.active].log;
-        let lines = log.source();
+        let lines = self
+            .preview
+            .as_ref()
+            .context("请先预览要发送的输出")?
+            .clone();
+        ensure!(
+            lines
+                .iter()
+                .all(|(id, _)| log.rows.front().is_some_and(|row| row.id <= *id)),
+            "日志已滚出缓冲，请重新选择"
+        );
         log.ai = Some(crate::ai::start(
             self.config.dsh.clone(),
             self.config.ai_timeout,
@@ -586,7 +614,7 @@ impl App {
             self.wake.clone(),
         )?);
         self.editor.focus("");
-        self.ai_panel = false;
+        self.preview = None;
         Ok(())
     }
 }

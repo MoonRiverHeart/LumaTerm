@@ -232,9 +232,9 @@ mod process_tests {
             r#"#!/bin/sh
 test "$1" = headless || exit 1
 grep -q 'fixture-output' || exit 2
-echo '{"type":"text","text":"{\"line\":1,\"style\":\"title\"}"}'
+printf '%s\n' '{"type":"text","text":"{\"line\":1,\"style\":\"title\"}"}'
 while [ ! -f "$0.ack" ]; do sleep 0.01; done
-echo '{"type":"final","text":"{\"line\":2,\"style\":\"ok\"}\n{\"line\":3,\"style\":\"error\"}"}'
+printf '%s\n' '{"type":"final","text":"{\"line\":2,\"style\":\"ok\"}\n{\"line\":3,\"style\":\"error\"}"}'
 "#,
         )
         .unwrap();
