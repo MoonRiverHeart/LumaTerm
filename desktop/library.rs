@@ -255,6 +255,11 @@ impl App {
         let y = r.y + 60.;
         let w = (r.w * 0.5 - 28.).min(370.);
         let cfg = &mut self.config;
+        if ui.at(R::new(r.right() - 168., r.y + 4., 168., 30.), |ui| {
+            ui.switch("切换动画", &mut cfg.animations)
+        }) {
+            self.dirty = true;
+        }
         let mut light = cfg.light as usize;
         sub(ui, R::new(left, y, w, 25.), "界面主题");
         if ui.at(R::new(left, y + 30., w, 38.), |ui| {

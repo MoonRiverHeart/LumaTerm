@@ -53,6 +53,9 @@ pub fn worker(profile: Profile, secret: Secret, key: String, sink: Sink) -> Sync
     std::thread::spawn(move || {
         let mut channel = None;
         for req in rx {
+            if sink.closed() {
+                break;
+            }
             let result = (|| {
                 if let Request::List(false, path) = &req {
                     return list(None, path);
@@ -66,6 +69,7 @@ pub fn worker(profile: Profile, secret: Secret, key: String, sink: Sink) -> Sync
                     Request::Copy { upload, from, to } => {
                         let mut last = Instant::now();
                         copy(sftp, upload, &from, &to, |n, total| {
+                            ensure!(!sink.closed(), "传输已取消");
                             if last.elapsed().as_millis() > 120 {
                                 last = Instant::now();
                                 sink.send(Event::File(Reply::Progress(format!(

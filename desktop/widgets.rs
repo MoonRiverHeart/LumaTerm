@@ -1,40 +1,40 @@
 pub use luma_ui::Rect as R;
 use luma_ui::{Color, Painter, Rect, Text, Theme, Ui, mix};
 
-pub const GREEN: Color = 0x48dcb1;
-pub const BLUE: Color = 0x87b9ff;
-pub const RED: Color = 0xfc8589;
-pub const GOLD: Color = 0xeebd79;
+pub const ACCENT: Color = 0xa9bcd3;
+pub const BLUE: Color = 0xa5b9d0;
+pub const RED: Color = 0xd2a09d;
+pub const GOLD: Color = 0xc7b292;
 
 pub fn palette(light: bool) -> Theme {
     if light {
         Theme {
-            background: 0xf7f9fb,
+            background: 0xf5f6f8,
             surface: 0xffffff,
             soft: 0xeef2f6,
             border: 0xdbe2e9,
-            text: 0x172332,
-            muted: 0x627487,
-            accent: 0x047d67,
-            hover: 0x096655,
-            pressed: 0x0f5b4b,
+            text: 0x262c34,
+            muted: 0x626d7b,
+            accent: 0x536b88,
+            hover: 0x475f7d,
+            pressed: 0x3b536f,
         }
     } else {
         Theme {
-            background: 0x101319,
-            surface: 0x181d25,
-            soft: 0x202732,
-            border: 0x2c3440,
-            text: 0xe5ebf4,
-            muted: 0x96a4b6,
-            accent: GREEN,
-            hover: 0x72eaca,
-            pressed: 0x32bd99,
+            background: 0x16181c,
+            surface: 0x1e2126,
+            soft: 0x292d34,
+            border: 0x343942,
+            text: 0xe0e4ea,
+            muted: 0x9ba3b0,
+            accent: ACCENT,
+            hover: 0xb9c9db,
+            pressed: 0x8fa4be,
         }
     }
 }
 pub fn ink(t: Theme, c: Color) -> Color {
-    if t.background == 0xf7f9fb {
+    if t.background == 0xf5f6f8 {
         mix(c, 0x001325, 0.44)
     } else {
         c
@@ -87,8 +87,8 @@ pub fn button(ui: &mut Ui, r: R, s: &str, k: usize) -> bool {
                 } else {
                     t.accent
                 },
-                if t.accent == GREEN {
-                    0x062b24
+                if t.accent == ACCENT {
+                    0x1a2534
                 } else {
                     0xffffff
                 },

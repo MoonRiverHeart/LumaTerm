@@ -32,6 +32,15 @@ pub fn level(text: &str) -> usize {
     }
     0
 }
+fn echoed_command(s: &str) -> Option<&str> {
+    let split = s.char_indices().find(|(i, ch)| {
+        matches!(ch, '$' | '#' | '%' | '❯' | '>' | '➜') && s[*i + ch.len_utf8()..].starts_with(' ')
+    })?;
+    let (i, c) = split;
+    let candidate = s[i + c.len_utf8()..].trim();
+    (!candidate.is_empty()).then_some(candidate)
+}
+
 #[derive(Clone)]
 pub struct Line {
     pub id: u64,
@@ -43,6 +52,12 @@ pub struct Line {
 }
 #[derive(Default)]
 pub struct Journal {
+    pub recording: Option<crate::archive::Recording>,
+    pub timeline: bool,
+    pub peek: Option<u64>,
+    pub jump: Option<u64>,
+    pub reveal: bool,
+    pub timeline_scroll: usize,
     pub rows: VecDeque<Line>,
     pub unit: u64,
     pub folded: HashSet<u64>,
@@ -55,12 +70,16 @@ pub struct Journal {
     pub marks: Marks,
     pub styled: bool,
     next: u64,
+    awaiting_echo: bool,
+    raw_enter: bool,
 }
 impl Journal {
     fn push(&mut self, text: String, heading: bool) {
         self.next += 1;
         if heading {
             self.unit = self.next;
+            self.reveal = true;
+            self.peek = None;
         }
         let level = level(&text);
         self.rows.push_back(Line {
@@ -71,6 +90,12 @@ impl Journal {
             level,
             heading,
         });
+        if let Some(rec) = &mut self.recording {
+            rec.batch.rows.push(self.rows.back().unwrap().clone());
+            if rec.batch.rows.len() >= 2048 {
+                rec.flush();
+            }
+        }
         if self.scroll > 0 {
             self.scroll += 1;
         }
@@ -79,6 +104,12 @@ impl Journal {
         {
             self.marks.remove(&old.id);
             self.folded.remove(&old.id);
+            if self.peek == Some(old.id) {
+                self.peek = None;
+            }
+            if self.jump == Some(old.id) {
+                self.jump = None;
+            }
             if self.selected == Some(old.id) {
                 self.selected = None;
             }
@@ -86,14 +117,28 @@ impl Journal {
     }
     pub fn command(&mut self, cmd: &str) {
         self.push(cmd.into(), true);
+        self.awaiting_echo = true;
+        self.raw_enter = false;
         self.selected = None;
         self.scroll = 0;
     }
     pub fn record(&mut self, text: String) {
-        if let Some(prev) = self.rows.back()
+        // The interactive shell can echo a submitted command, once. Never
+        // suppress later output just because its suffix matches the command.
+        if std::mem::take(&mut self.awaiting_echo)
+            && let Some(prev) = self.rows.back()
             && prev.heading
-            && text.trim_end().ends_with(&prev.text)
+            && text.trim_end().ends_with(prev.text.trim_end())
         {
+            return;
+        }
+        // Group direct input only from the terminal's *visible* prompt echo.
+        // No keystrokes or no-echo password answers are buffered for history.
+        if std::mem::take(&mut self.raw_enter)
+            && let Some(command) = echoed_command(&text)
+        {
+            self.push(command.into(), true);
+            self.selected = None;
             return;
         }
         self.push(text, false);
@@ -181,6 +226,8 @@ impl Journal {
     }
     pub fn reset(&mut self) {
         *self = Self {
+            timeline: self.timeline,
+            recording: self.recording.take(),
             next: self.next,
             ..Self::default()
         };
@@ -279,6 +326,30 @@ pub struct Tab {
 fn nz(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap()
 }
+fn cursor_text(screen: &vt100::Screen, cols: u16) -> String {
+    let (row, _) = screen.cursor_position();
+    let mut start = row;
+    while start > 0 && screen.row_wrapped(start - 1) {
+        start -= 1;
+    }
+    let mut text = String::new();
+    for r in start..=row {
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c) {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.has_contents() {
+                    text.push_str(cell.contents());
+                } else {
+                    text.push(' ');
+                }
+            }
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
 impl Tab {
     pub fn new(profile: Profile) -> Self {
         let decoder = profile
@@ -289,7 +360,10 @@ impl Tab {
             status: Status::Connecting,
             mode: Mode::Screen,
             parser: vt100::Parser::new_with_callbacks(nz(26), nz(96), 3000, ShellEvents::default()),
-            log: Journal::default(),
+            log: Journal {
+                timeline: true,
+                ..Journal::default()
+            },
             files: Browser::default(),
             draft: String::new(),
             suggest: None,
@@ -343,6 +417,12 @@ impl Tab {
         }
         self.send(Input::Data(data))
     }
+    pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
+        if data == b"\r" && !self.parser.screen().alternate_screen() {
+            self.log.raw_enter = true;
+        }
+        self.write(data)
+    }
     pub fn encode(&self, text: &str) -> Vec<u8> {
         if self.profile.gbk {
             encoding_rs::GBK.encode(text).0.into_owned()
@@ -380,6 +460,9 @@ impl Tab {
         }
     }
     pub fn feed(&mut self, bytes: &[u8]) {
+        if let Some(rec) = &mut self.log.recording {
+            rec.batch.raw.extend_from_slice(bytes);
+        }
         let mut utf = String::new();
         let bytes = if let Some(decoder) = &mut self.decoder {
             utf.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
@@ -398,33 +481,18 @@ impl Tab {
                 self.parser.process(rest);
                 let screen = self.parser.screen();
                 if !screen.alternate_screen() {
-                    let (row, _) = screen.cursor_position();
-                    let mut start = row;
-                    while start > 0 && screen.row_wrapped(start - 1) {
-                        start -= 1;
-                    }
-                    let mut text = String::new();
-                    for r in start..=row {
-                        for c in 0..self.size.0 {
-                            if let Some(cell) = screen.cell(r, c) {
-                                if cell.is_wide_continuation() {
-                                    continue;
-                                }
-                                if cell.has_contents() {
-                                    text.push_str(cell.contents());
-                                } else {
-                                    text.push(' ');
-                                }
-                            }
-                        }
-                    }
-                    text.truncate(text.trim_end().len());
+                    let text = cursor_text(screen, self.size.0);
                     self.log.record(text);
                 }
                 self.parser.process(b"\n");
             } else {
                 self.parser.process(part);
             }
+        }
+        if let Some(rec) = &mut self.log.recording
+            && !self.parser.screen().alternate_screen()
+        {
+            rec.batch.tail = cursor_text(self.parser.screen(), self.size.0);
         }
         if scroll > 0 {
             let added = self.parser.screen().scrollback_len().saturating_sub(before);
@@ -487,6 +555,9 @@ impl Tab {
                 }
             }
         }
+        if let Some(rec) = &mut self.log.recording {
+            rec.flush();
+        }
         notice
     }
 }
@@ -544,5 +615,22 @@ mod tests {
             log.preview(&ids).unwrap(),
             vec![(2, "WARN old".to_string())]
         );
+    }
+
+    #[test]
+    fn direct_commands_use_visible_echo_and_never_hide_next_line() {
+        let mut j = Journal {
+            raw_enter: true,
+            ..Journal::default()
+        };
+        j.record("dev@host:~$ cat report".into());
+        assert!(j.rows[0].heading);
+        j.command("echo hello");
+        j.record("shell$ echo hello".into());
+        j.record("echo hello".into());
+        assert_eq!(j.source()[0].1, "echo hello");
+        j.raw_enter = true;
+        j.record("Password:".into());
+        assert!(!j.rows.back().unwrap().heading);
     }
 }

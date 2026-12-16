@@ -27,6 +27,7 @@ impl App {
                 Page::Home => self.home_view(ui, page),
                 Page::Form => self.connection_view(ui, page),
                 Page::Session => self.workspace(ui, main),
+                Page::Recordings => self.recordings(ui, page),
                 Page::Settings => self.settings(ui, page),
                 _ => self.library(ui, page),
             }
@@ -70,7 +71,7 @@ impl App {
             if self.config.light {
                 0xffffff
             } else {
-                0x07352c
+                0x192636
             },
         );
         bold(
@@ -85,15 +86,33 @@ impl App {
             (Page::Commands, "快捷命令", "bolt"),
             (Page::History, "命令历史", "history"),
             (Page::Staging, "暂存区", "archive"),
+            (Page::Recordings, "终端归档", "folder"),
             (Page::Settings, "偏好设置", "settings"),
         ];
+        let selected = nav.iter().position(|(page, _, _)| {
+            self.page == *page || *page == Page::Home && self.page == Page::Form
+        });
+        let target = match selected {
+            Some(5) => r.h - 58.,
+            Some(i) => 77. + i as f32 * 40.,
+            None => 340. + (self.active as f32 - self.tab_scroll as f32) * 51. + 4.,
+        };
+        let duration = if self.config.animations {
+            Duration::from_millis(150)
+        } else {
+            Duration::ZERO
+        };
+        let indicator = ui.animate(target, duration);
+        if selected.is_some() || (target >= 340. && target < r.h - 128.) {
+            fill(ui, R::new(3., indicator + 10., 3., 19.), 1.5, t.accent);
+        }
         for (i, (page, label, logo)) in nav.into_iter().enumerate() {
             let area = R::new(
                 12.,
-                if i == 4 {
+                if i == 5 {
                     r.h - 58.
                 } else {
-                    82. + i as f32 * 43.
+                    77. + i as f32 * 40.
                 },
                 r.w - 24.,
                 39.,
@@ -128,16 +147,16 @@ impl App {
                 self.page(page);
             }
         }
-        rule(ui, R::new(20., 269., r.w - 40., 1.));
+        rule(ui, R::new(20., 290., r.w - 40., 1.));
         sub(
             ui,
-            R::new(23., 283., r.w - 60., 30.),
+            R::new(23., 302., r.w - 60., 30.),
             &format!("会话   {}", self.tabs.len()),
         );
-        if icon_btn(ui, R::new(r.w - 49., 282., 30., 30.), "plus") {
+        if icon_btn(ui, R::new(r.w - 49., 301., 30., 30.), "plus") {
             self.form(Profile::default(), None);
         }
-        let list = R::new(12., 322., r.w - 24., r.h - 454.);
+        let list = R::new(12., 340., r.w - 24., r.h - 472.);
         let count = (list.h / 51.) as usize;
         scroll(
             ui,
@@ -191,7 +210,7 @@ impl App {
             }
         }
         if self.tabs.is_empty() {
-            sub(ui, R::new(24., 322., r.w - 35., 28.), "暂无打开的会话");
+            sub(ui, R::new(24., 340., r.w - 35., 28.), "暂无打开的会话");
         }
         let local = R::new(16., r.h - 116., r.w - 32., 39.);
         if ui.clickable(local, |p, h, _| {
@@ -221,13 +240,13 @@ impl App {
         sub(ui, R::new(r.x, r.y + 57., r.w, 24.), "快速开始");
         let w = (r.w - 28.) / 3.;
         let cards = [
-            ("SSH", "远程终端与 SFTP", "key", GREEN, Protocol::Ssh),
-            ("Telnet", "交互登录", "network", BLUE, Protocol::Telnet),
+            ("SSH", "远程终端与 SFTP", "key", ACCENT, Protocol::Ssh),
+            ("Telnet", "交互登录", "network", ACCENT, Protocol::Telnet),
             (
                 "本地终端",
                 "系统 Shell",
                 "terminal",
-                0xc2a2ff,
+                ACCENT,
                 Protocol::Local,
             ),
         ];
@@ -619,6 +638,9 @@ impl App {
         panel(ui, a);
         let (label, msg) = match action {
             Confirm::Disconnect(_) => ("断开连接", "将保留当前终端画面和日志，可以稍后重新连接。"),
+            Confirm::RemoveArchive(_) => {
+                ("删除归档", "将永久删除这次会话的全部归档文本和原始输出。")
+            }
             Confirm::Close(_) => ("关闭会话", "正在运行的命令和传输将中止。"),
             Confirm::Delete(_) => ("删除连接", "将移除连接和记住的密码，已打开的会话不受影响。"),
             Confirm::Quit => ("退出 LumaTerm", "所有会话将断开，未完成的操作会中止。"),

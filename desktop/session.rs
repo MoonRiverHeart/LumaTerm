@@ -12,6 +12,10 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -37,13 +41,23 @@ pub enum Event {
 pub struct Link {
     pub tx: SyncSender<Input>,
     pub rx: Receiver<Event>,
+    closed: Arc<AtomicBool>,
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 #[derive(Clone)]
 pub struct Sink {
     tx: SyncSender<Event>,
+    closed: Arc<AtomicBool>,
     wake: Option<winit::event_loop::EventLoopProxy<()>>,
 }
 impl Sink {
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
     pub fn send(&self, event: Event) -> Result<()> {
         self.tx
             .send(event)
@@ -63,7 +77,12 @@ pub fn start(
 ) -> Link {
     let (tx, commands) = mpsc::sync_channel(256);
     let (output, rx) = mpsc::sync_channel(32);
-    let sink = Sink { tx: output, wake };
+    let closed = Arc::new(AtomicBool::new(false));
+    let sink = Sink {
+        tx: output,
+        wake,
+        closed: closed.clone(),
+    };
     thread::spawn(move || {
         let result = match profile.protocol {
             Protocol::Local => local(size, &commands, &sink),
@@ -75,7 +94,7 @@ pub fn start(
             Err(e) => format!("{e:#}"),
         }));
     });
-    Link { tx, rx }
+    Link { tx, rx, closed }
 }
 
 fn pty((cols, rows): Size) -> PtySize {
@@ -290,6 +309,9 @@ fn ssh(
                 .context("无法读取系统密码，请编辑连接并重新输入")?,
         );
     }
+    if sink.closed() {
+        return Ok(());
+    }
     if let Err(e) = authenticate(&s, &p, &secret) {
         if saved && let Ok(entry) = p.keyring() {
             let _ = entry.delete_credential();
@@ -316,7 +338,7 @@ fn ssh(
     let mut write = None;
     let mut resize = None;
     let mut keep = Instant::now();
-    loop {
+    while !sink.closed() {
         if write.is_none() && resize.is_none() {
             match rx.try_recv() {
                 Ok(Input::Data(data)) => write = Some((data, 0)),
@@ -326,7 +348,9 @@ fn ssh(
                         crate::files::worker(p.clone(), secret.clone(), fp.clone(), sink.clone())
                     });
                     if queue.try_send(req).is_err() {
-                        sink.send(Event::Notice("传输队列已满".into()))?;
+                        sink.send(Event::File(crate::files::Reply::Error(
+                            "传输队列已满".into(),
+                        )))?;
                     }
                 }
                 Err(TryRecvError::Disconnected) => break,

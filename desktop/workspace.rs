@@ -25,6 +25,13 @@ impl App {
             Status::Verify(_) => "待确认",
         };
         let color = if live { t.accent } else { ink(t, GOLD) };
+        let recording = if self.archive.error.is_some() {
+            "归档异常"
+        } else if tab.log.recording.is_some() {
+            "自动归档"
+        } else {
+            "未归档"
+        };
         let desc = match profile.protocol {
             Protocol::Local => "本地 Shell".into(),
             Protocol::Telnet => profile.endpoint(),
@@ -41,7 +48,7 @@ impl App {
         sub(
             ui,
             R::new(r.x + 40., r.y + 39., r.w - 435., 23.),
-            &format!("{status}   ·   {desc}"),
+            &format!("{status}   ·   {desc}   ·   {recording}"),
         );
         let modes = if ssh {
             &["终端", "日志", "文件"][..]
@@ -155,7 +162,7 @@ impl App {
             self.files_view(ui, body);
             return;
         }
-        if self.pin_history && body.w >= 760. {
+        if self.pin_history && body.w >= 760. && self.preview.is_none() {
             let region = R::new(body.right() - 230., body.y, 230., body.h);
             self.pinned(ui, region);
             body.w -= 246.;
@@ -458,6 +465,21 @@ impl App {
             }
         }
         if screen.scrollback() > 0
+            && screen.scrollback() == screen.scrollback_len()
+            && let Some(record) = &tab.log.recording
+            && btn(
+                ui,
+                R::new(r.right() - 255., r.bottom() - 34., 122., 32.),
+                "查看全部归档",
+            )
+        {
+            let id = record.id;
+            let name = tab.profile.name.clone();
+            self.page(Page::Recordings);
+            self.archive.show(Some(id), name);
+            return;
+        }
+        if screen.scrollback() > 0
             && button(
                 ui,
                 R::new(r.right() - 125., r.bottom() - 34., 120., 32.),
@@ -708,32 +730,47 @@ impl App {
             R::new(left, y, end - left - 188., 32.),
             &format!("{} 行   ·   {}", visible.len(), log.title()),
         );
-        for (k, label) in ["上一条", "下一条"].into_iter().enumerate() {
-            if ghost(ui, R::new(end - 188. + k as f32 * 62., y, 62., 32.), label) {
-                let current = log.selected.unwrap_or(log.unit);
-                let mut indices = visible
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| log.rows[**i].heading);
-                let target = if k == 0 {
-                    indices.rfind(|(_, i)| log.rows[**i].unit < current)
-                } else {
-                    indices.find(|(_, i)| log.rows[**i].unit > current)
-                };
-                if let Some((pos, &idx)) = target {
-                    log.selected = Some(log.rows[idx].unit);
-                    let cap = ((r.h - 88.)
-                        / (self.config.font_size + self.config.spacing + 5) as f32)
-                        as usize;
-                    log.scroll = visible.len().saturating_sub(cap + pos);
-                }
+        if button(
+            ui,
+            R::new(end - 192., y, 72., 32.),
+            "时间线",
+            if log.timeline { 4 } else { 2 },
+        ) {
+            log.timeline ^= true;
+            log.peek = None;
+            self.editor.focus("");
+        }
+        if ghost(ui, R::new(end - 119., y, 58., 32.), "归档") {
+            let id = log.recording.as_ref().map(|r| r.id);
+            let name = self.tabs[self.active].profile.name.clone();
+            self.page(Page::Recordings);
+            if id.is_some() {
+                self.archive.show(id, name);
             }
+            return;
         }
         if ghost(ui, R::new(end - 60., y, 60., 32.), "清屏") {
             log.reset();
             return;
         }
-        let area = R::new(x, y + 43., r.w, r.h - 87.);
+        let mut area = R::new(x, y + 43., r.w, r.h - 87.);
+        if log.timeline {
+            let width = (r.w * 0.24).clamp(175., 242.);
+            let rail = R::new(area.right() - width, area.y, width, area.h);
+            if log.rail(ui, rail, self.editor.mouse, &visible) {
+                self.editor.focus("");
+            }
+            area.w -= width + 12.;
+        }
+        if let Some(id) = log.jump
+            && !visible.iter().any(|&idx| log.rows[idx].unit == id)
+        {
+            log.query.clear();
+            log.filter = 0;
+            ui.request_redraw();
+            return;
+        }
+        let end = area.right();
         let fs = self.config.font_size as f32;
         let h = fs + self.config.spacing as f32 + 5.;
         let cap = (area.h / h) as usize;
@@ -741,6 +778,11 @@ impl App {
             log.scroll = log
                 .scroll
                 .saturating_add_signed((ui.scroll_delta() * 3.).round() as isize);
+        }
+        let was_folded = log.jump.is_some_and(|id| log.folded.contains(&id));
+        log.locate(&visible, cap);
+        if was_folded {
+            ui.request_redraw();
         }
         let max = visible.len().saturating_sub(cap);
         log.scroll = log.scroll.min(max);
@@ -774,21 +816,21 @@ impl App {
         let mut copied = None;
         for (j, &i) in visible.iter().skip(first).take(cap).enumerate() {
             let row = &log.rows[i];
-            let a = R::new(x, area.y + j as f32 * h, r.w - 8., h);
+            let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
             let style = log.marks.get(&row.id).copied().filter(|_| log.styled);
             let color = ink(
                 t,
                 match style {
                     Some(Style::Error) => RED,
                     Some(Style::Warn) => GOLD,
-                    Some(Style::Ok) => GREEN,
+                    Some(Style::Ok) => 0x9bb8ac,
                     Some(Style::Code | Style::Title) => BLUE,
                     _ => [
                         if self.config.light { 0xa4b7ce } else { t.muted },
                         GOLD,
                         RED,
                         BLUE,
-                        0xbf9af7,
+                        0xa2a9bb,
                     ][row.level],
                 },
             );
@@ -842,7 +884,7 @@ impl App {
                             t.background,
                             color,
                             if style == Some(Style::Title) {
-                                0.15
+                                0.10
                             } else {
                                 0.055
                             },
@@ -1054,8 +1096,8 @@ impl App {
 }
 fn ansi(color: vt100::Color, default: u32) -> u32 {
     const COLORS: [u32; 16] = [
-        0x252a33, 0xff737e, 0x6fd9a5, 0xffcc81, 0x70a7fa, 0xcaa0ff, 0x6ddae7, 0xd4dbe5, 0x7a8497,
-        0xff9098, 0x93f2bf, 0xffdf9a, 0x99c4ff, 0xdfbdff, 0x93edff, 0xffffff,
+        0x252a33, 0xcf908d, 0x94b69b, 0xc5ae87, 0x91a8c3, 0xb5a2c0, 0x8eb5ba, 0xd4dbe5, 0x7a8497,
+        0xe2aaa5, 0xaccdb1, 0xe0c8a1, 0xb3c5dd, 0xcbb9d7, 0xa8ced4, 0xffffff,
     ];
     match color {
         vt100::Color::Default => default,

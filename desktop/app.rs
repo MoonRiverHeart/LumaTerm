@@ -16,6 +16,7 @@ pub enum Page {
     Commands,
     History,
     Staging,
+    Recordings,
     Settings,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -27,6 +28,7 @@ pub enum Confirm {
     Quit,
     Forget,
     ForgetKey(usize),
+    RemoveArchive(i64),
     Import,
 }
 #[derive(Default)]
@@ -43,6 +45,7 @@ pub struct App {
     pub path: Option<PathBuf>,
     pub wake: Option<EventLoopProxy<()>>,
     pub tabs: Vec<Tab>,
+    pub archive: crate::archive::Archive,
     pub active: usize,
     pub page: Page,
     pub editor: Editor,
@@ -74,6 +77,15 @@ pub struct App {
 impl App {
     pub fn new(config: Config, path: Option<PathBuf>, wake: Option<EventLoopProxy<()>>) -> Self {
         Self {
+            archive: path
+                .as_ref()
+                .map(|p| {
+                    crate::archive::Archive::open(
+                        p.with_file_name("sessions.sqlite3"),
+                        wake.clone(),
+                    )
+                })
+                .unwrap_or_default(),
             mono: Default::default(),
             key_port: config.default_port.to_string(),
             timeout: config.ai_timeout.to_string(),
@@ -138,6 +150,9 @@ impl App {
         }
     }
     pub fn poll(&mut self) {
+        if let Some(message) = self.archive.poll() {
+            self.notice(message);
+        }
         for tab in &mut self.tabs {
             if let Some(msg) = tab.poll() {
                 self.toast = Some((msg, Instant::now()));
@@ -156,6 +171,9 @@ impl App {
         }
     }
     pub fn page(&mut self, page: Page) {
+        if page == Page::Recordings {
+            self.archive.show(None, String::new());
+        }
         self.page = page;
         self.editor.focus("");
         self.query.clear();
@@ -210,6 +228,20 @@ impl App {
                 .context("端口应为 0 到 65535 的整数")?
         };
         p.normalize()?;
+        if p.remember && self.form.secret.is_empty() {
+            ensure!(
+                self.form.index.is_some_and(|i| {
+                    let saved = &self.config.connections[i];
+                    saved.remember && saved.account() == p.account()
+                }),
+                "请填写要记住的密码"
+            );
+        }
+        if !open && p.remember && !self.form.secret.is_empty() {
+            p.keyring()?
+                .set_password(&self.form.secret)
+                .context("无法保存到系统钥匙串")?;
+        }
         if let Some(index) = self.form.index {
             let old = &self.config.connections[index];
             if old.remember && (!p.remember || old.account() != p.account()) {
@@ -244,6 +276,9 @@ impl App {
             .get(&tab.profile.endpoint())
             .cloned();
         tab.start(secret, fp, self.wake.clone());
+        if replace.is_none() && self.config.record_output {
+            tab.log.recording = self.archive.record(&tab.profile);
+        }
         if let Some(i) = replace {
             tab.log = std::mem::take(&mut self.tabs[i].log);
             tab.log.command("重新连接");
@@ -293,6 +328,16 @@ impl App {
         self.confirm = None;
         match action {
             Confirm::Quit => self.quit = true,
+            Confirm::RemoveArchive(id) => {
+                ensure!(
+                    !self
+                        .tabs
+                        .iter()
+                        .any(|t| t.log.recording.as_ref().is_some_and(|r| r.id == id)),
+                    "请先关闭该会话"
+                );
+                self.archive.remove(id);
+            }
             Confirm::Close(i) => self.close(i),
             Confirm::Disconnect(i) => {
                 self.tabs[i].disconnect();
@@ -339,6 +384,9 @@ impl App {
                     for p in self.config.connections.iter().filter(|p| p.remember) {
                         forget(p)?;
                     }
+                    // Output recording is a local privacy choice; importing an
+                    // unrelated workspace must not silently turn it on or off.
+                    next.record_output = self.config.record_output;
                     self.config = next;
                     self.key_port = self.config.default_port.to_string();
                     self.timeout = self.config.ai_timeout.to_string();
@@ -472,10 +520,30 @@ impl App {
             {
                 bytes[1] = b'O';
             }
-            return t.write(bytes);
+            return t.interact(bytes);
+        }
+        if self.page == Page::Session
+            && self.tabs[self.active].mode == Mode::Logs
+            && self.preview.is_none()
+            && self.editor.focus.is_empty()
+        {
+            let log = &mut self.tabs[self.active].log;
+            if log.navigate(key) {
+                return Ok(());
+            }
+            if key == "\x1b" && log.peek.take().is_some() {
+                return Ok(());
+            }
         }
         if key == "\x1b" {
-            if self.preview.is_some() {
+            if self.page == Page::Recordings && self.archive.detail.is_some() {
+                self.archive.detail = None;
+            } else if self.page == Page::Recordings
+                && self.archive.query.session.is_some()
+                && self.editor.focus.is_empty()
+            {
+                self.archive.show(None, String::new());
+            } else if self.preview.is_some() {
                 self.preview = None;
             } else if self.show_template {
                 self.show_template = false;
@@ -533,6 +601,11 @@ impl App {
         }
         if key == "\r" {
             match (self.page, id) {
+                (Page::Recordings, "record_query") => {
+                    self.archive.query.offset = 0;
+                    self.archive.query.start = None;
+                    self.archive.reload();
+                }
                 (Page::Form, _) => self.submit(true)?,
                 (Page::Session, "draft") => self.execute(&self.tabs[self.active].draft.clone())?,
                 (Page::Session, "ai") => self.start_ai()?,
@@ -551,6 +624,7 @@ impl App {
             "key" => &mut p.key_path,
             "group" => &mut p.group,
             "remote" => &mut p.remote_path,
+            "record_query" => &mut self.archive.query.text,
             "query" => {
                 self.scroll = 0;
                 &mut self.query

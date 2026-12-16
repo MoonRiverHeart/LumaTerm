@@ -2,13 +2,17 @@
 #![forbid(unsafe_code)]
 mod ai;
 mod app;
+mod archive;
 mod config;
 mod files;
 mod library;
 mod mono;
+mod motion;
+mod recordings;
 mod session;
 mod telnet;
 mod terminal;
+mod timeline;
 mod views;
 mod widgets;
 mod workspace;
@@ -40,6 +44,7 @@ struct Desktop {
     ui: Context,
     mods: ModifiersState,
     err: Option<Box<dyn std::error::Error>>,
+    transition: motion::Transition,
 }
 
 fn main() -> Result<()> {
@@ -54,6 +59,7 @@ fn main() -> Result<()> {
         ui: Context::default(),
         mods: ModifiersState::empty(),
         err: None,
+        transition: Default::default(),
     };
     events.run_app(&mut desktop)?;
     desktop.app.flush();
@@ -81,12 +87,25 @@ impl Desktop {
             display.pix = Some(Pixmap::new(size.width, size.height).ok_or("窗口尺寸无效")?);
         }
         let pix = display.pix.as_mut().unwrap();
-        let again = self
+        let previous = self.app.view_id();
+        let mut again = self
             .ui
             .render(pix, w.scale_factor() as f32, |ui| self.app.view(ui));
+        if self.app.view_id() != previous {
+            again |= self
+                .ui
+                .render(pix, w.scale_factor() as f32, |ui| self.app.view(ui));
+        }
+        let fade = self.transition.amount(&self.app);
+        let base = widgets::palette(self.app.config.light).background;
         let mut frame = display.surface.buffer_mut()?;
         for (dst, p) in frame.iter_mut().zip(pix.pixels()) {
-            *dst = u32::from_be_bytes([0, p.red(), p.green(), p.blue()]);
+            let rgb = u32::from_be_bytes([0, p.red(), p.green(), p.blue()]);
+            *dst = if fade == 0 {
+                rgb
+            } else {
+                motion::fade(rgb, base, fade)
+            };
         }
         w.pre_present_notify();
         frame.present()?;
@@ -105,9 +124,14 @@ impl Desktop {
         if again {
             w.request_redraw();
         }
+        let timer = self
+            .ui
+            .redraw_after()
+            .into_iter()
+            .chain((fade > 0).then_some(std::time::Duration::from_millis(16)))
+            .min();
         events.set_control_flow(
-            self.ui
-                .redraw_after()
+            timer
                 .map(|d| ControlFlow::WaitUntil(Instant::now() + d))
                 .unwrap_or(ControlFlow::Wait),
         );
@@ -125,6 +149,10 @@ impl Desktop {
             let letter = ch.to_ascii_lowercase();
             if shift || cmd {
                 match letter.as_str() {
+                    "q" => {
+                        app.confirm = Some(Confirm::Quit);
+                        return Ok(());
+                    }
                     "n" => {
                         app.form(Default::default(), None);
                         return Ok(());
@@ -224,6 +252,10 @@ impl Desktop {
         };
         let win = display.win.clone();
         match event {
+            WindowEvent::Destroyed => {
+                events.exit();
+                return Ok(());
+            }
             WindowEvent::CloseRequested => {
                 if self
                     .app
