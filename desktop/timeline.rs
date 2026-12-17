@@ -41,7 +41,10 @@ impl Journal {
             " " => self.toggle_follow(),
             "\x1b[5~" => self.read.page -= 1,
             "\x1b[6~" => self.read.page += 1,
-            "\x1b[H" => self.read.top = self.rows.front().map(|r| r.id),
+            "\x1b[H" => {
+                self.read.offset = 0;
+                self.read.top = self.rows.front().map(|r| r.id);
+            }
             "\x1b[F" => self.follow(),
             "\r" if self.peek.is_some() => self.jump = self.peek,
             "\x1b[A" | "\x1b[B" => {
@@ -96,6 +99,7 @@ impl Journal {
         self.read.issue = None;
         self.read.paused = None;
         self.read.top = Some(id);
+        self.read.offset = 0;
         self.read.hit = None;
         self.read.step = 0;
         self.read.page = 0;

@@ -1,8 +1,12 @@
 // Live output, folding, filtering and eviction all change the row count.
 // Keep a stable line ID at the top while reading instead of a distance from
 // the tail. Only explicit navigation should move a paused viewport.
-use crate::terminal::{Journal, Line};
+use crate::{
+    terminal::{Journal, Line},
+    wrapping::{Layout, Piece},
+};
 use regex::{Regex, RegexBuilder};
+use std::cell::RefCell;
 use std::{
     collections::{HashSet, VecDeque},
     rc::Rc,
@@ -11,6 +15,9 @@ use std::{
 #[derive(Default)]
 pub struct Reading {
     pub top: Option<u64>,
+    pub offset: usize,
+    pub breaks: crate::wrapping::Breaks,
+    context: usize,
     pub hit: Option<u64>,
     pub step: i32,
     pub page: i32,
@@ -38,6 +45,7 @@ struct Search {
     scanned: u64,
 }
 pub struct Results {
+    pub layout: RefCell<Layout>,
     pub rows: Vec<usize>,
     pub pattern: Option<Regex>,
     pub hits: Vec<u64>,
@@ -97,6 +105,8 @@ impl Search {
 impl Journal {
     pub fn follow(&mut self) {
         self.read.top = None;
+        self.read.offset = 0;
+        self.read.context = 0;
         self.read.paused = None;
         self.read.issue = None;
         self.read.hit = None;
@@ -199,6 +209,7 @@ impl Journal {
                     .collect()
             };
             return Ok(Results {
+                layout: Default::default(),
                 rows,
                 pattern: None,
                 hits: Vec::new(),
@@ -236,6 +247,7 @@ impl Journal {
                 .collect()
         };
         Ok(Results {
+            layout: Default::default(),
             rows,
             hits,
             pattern: cache.pattern.clone()?,
@@ -266,13 +278,33 @@ impl Journal {
             self.peek = None;
             self.reveal = true;
             self.read.hit = Some(hit);
-            self.read.top = Some(self.rows[res.rows[pos.saturating_sub(cap / 3)]].id);
+            self.read.top = Some(hit);
+            self.read.offset = res
+                .pattern
+                .as_ref()
+                .and_then(|re| re.find(&self.rows[idx].text))
+                .map_or(0, |m| m.start());
+            self.read.context = cap / 3;
         }
     }
+    #[cfg(test)]
     pub fn first_row(&mut self, visible: &[usize], cap: usize, delta: isize) -> usize {
+        let mut layout = Layout::default();
+        layout.update(80, visible.iter().map(|&i| (i, self.rows[i].text.as_str())));
+        self.first_piece(&layout.parts, cap, delta)
+    }
+    pub fn first_piece(&mut self, visible: &[Piece], cap: usize, delta: isize) -> usize {
         let max = visible.len().saturating_sub(cap);
+        let context = std::mem::take(&mut self.read.context);
         let top = self.read.top.map_or(max, |id| {
-            visible.partition_point(|&i| self.rows[i].id < id).min(max)
+            let pos = visible.partition_point(|part| {
+                let current = self.rows[part.index].id;
+                current < id || (current == id && part.start <= self.read.offset)
+            });
+            let matched = pos > 0 && self.rows[visible[pos - 1].index].id == id;
+            (pos - usize::from(matched))
+                .saturating_sub(context)
+                .min(max)
         });
         let page = std::mem::take(&mut self.read.page);
         let step = delta
@@ -280,10 +312,11 @@ impl Journal {
         let first = top.saturating_add_signed(step).min(max);
         if first == max && step > 0 && self.read.paused.is_none() {
             self.follow();
-        } else if let Some(&idx) = visible.get(first)
+        } else if let Some(part) = visible.get(first)
             && (self.read.top.is_some() || first < max)
         {
-            self.read.top = Some(self.rows[idx].id);
+            self.read.top = Some(self.rows[part.index].id);
+            self.read.offset = part.start;
         }
         first
     }
@@ -292,6 +325,37 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrolling_and_search_anchor_continuations_by_byte() {
+        let mut log = Journal::default();
+        log.record("abcdefg考试xyz".into());
+        log.record("end".into());
+        log.query = "考试".into();
+        let results = log.results(false).unwrap();
+        let mut layout = Layout::default();
+        layout.update(
+            4,
+            results.rows.iter().map(|&i| (i, log.rows[i].text.as_str())),
+        );
+        log.find_next(false);
+        log.seek_hit(&results, 2);
+        assert_eq!(log.first_piece(&layout.parts, 2, 0), 2);
+        assert_eq!(log.read.offset, 7);
+        assert_eq!(log.first_piece(&layout.parts, 2, -1), 1);
+        assert_eq!(log.read.offset, 4);
+        log.record("a考试".into());
+        layout.update(
+            3,
+            log.rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.text.as_str())),
+        );
+        assert_eq!(log.first_piece(&layout.parts, 2, 0), 1);
+        assert_eq!(log.read.offset, 3);
+        log.navigate("\x1b[H");
+        assert_eq!(log.first_piece(&layout.parts, 2, 0), 0);
+    }
     #[test]
     fn filtered_new_output_keeps_the_top_line_until_follow() {
         let mut j = Journal::default();

@@ -1,3 +1,4 @@
+use crate::rich::{Highlights, Kind, Render, cell_width};
 use crate::{
     app::{App, Confirm},
     archive::Destination,
@@ -110,6 +111,7 @@ impl App {
             bar += 29.;
         }
         let a = &mut self.archive;
+        let mut highlights = Highlights::default();
         if let Some(idx) = a.detail
             && let Some(item) = a.rows.get(idx)
         {
@@ -127,8 +129,12 @@ impl App {
             } else {
                 item.kind
             };
-            let raw = crate::rich::format_detail(&item.title, kind);
-            let lines = crate::library::wrap(&raw, (r.w / 9.) as usize);
+            let raw = if item.spans.is_empty() {
+                std::borrow::Cow::Owned(crate::rich::format_detail(&item.title, kind))
+            } else {
+                std::borrow::Cow::Borrowed(item.title.as_str())
+            };
+            let lines = crate::wrapping::ranges(&raw, (list.w / cell_width(14.)) as usize);
             let cap = (list.h / 24.) as usize;
             scroll(
                 ui,
@@ -139,17 +145,20 @@ impl App {
                 self.editor.mouse,
             );
             for (i, v) in lines.iter().skip(a.detail_scroll).take(cap).enumerate() {
-                crate::rich::Render {
+                Render {
                     mono: &mut self.mono,
                     theme: t,
                     size: 14.,
                     search: None,
+                    highlights: &mut highlights,
                 }
-                .draw(
+                .draw_range(
                     &mut ui.paint,
                     R::new(list.x, list.y + i as f32 * 24., list.w, 24.),
-                    v,
+                    &raw,
                     kind,
+                    v.clone(),
+                    &item.spans,
                 );
             }
             return;
@@ -250,11 +259,23 @@ impl App {
         let list = R::new(x, top, r.w, r.bottom() - top - 47.);
         let h = if single { 32. } else { 58. };
         let cap = (list.h / h) as usize;
+        let anchor = a.layout.parts.get(a.scroll).copied();
+        let columns = ((list.w - 205.) / cell_width(14.)).floor() as usize;
+        a.layout.update(
+            columns,
+            a.rows
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (i, if single { item.title.as_str() } else { "" })),
+        );
+        if let Some(part) = anchor {
+            a.scroll = a.layout.position(part.index, part.start);
+        }
         scroll(
             ui,
             list,
             &mut a.scroll,
-            a.rows.len(),
+            a.layout.parts.len(),
             cap,
             self.editor.mouse,
         );
@@ -272,10 +293,11 @@ impl App {
             );
         }
         let search = &a.pattern;
-        for (j, item) in a.rows.iter().skip(a.scroll).take(cap).enumerate() {
+        for (j, &part) in a.layout.parts.iter().skip(a.scroll).take(cap).enumerate() {
+            let item = &a.rows[part.index];
+            let head = j == 0 || part.start == 0;
             let row = R::new(x, list.y + j as f32 * h, r.w - 9., h - 1.);
             if ui.clickable(row, |p, hover, _| {
-                let c = if item.heading { t.accent } else { t.text };
                 if hover || item.heading {
                     p.rounded(
                         row,
@@ -288,21 +310,23 @@ impl App {
                     );
                 }
                 if single {
-                    let prev = (j > 0).then(|| &a.rows[a.scroll + j - 1]);
+                    let prev = (j > 0).then(|| &a.rows[a.layout.parts[a.scroll + j - 1].index]);
                     let color = match item.tag.split_whitespace().last() {
                         Some("WARN") => ink(t, GOLD),
                         Some("ERROR") => ink(t, RED),
                         _ => t.muted,
                     };
                     let reveal = hover || item.heading || color != t.muted;
-                    if reveal || prev.is_none_or(|p| p.time != item.time || p.tag != item.tag) {
+                    if head
+                        && (reveal || prev.is_none_or(|p| p.time != item.time || p.tag != item.tag))
+                    {
                         p.text(
                             R::new(x + 6., row.y, 112., row.h),
                             &item.time,
                             Text::new(12., t.muted),
                         );
                     }
-                    if reveal || prev.is_none_or(|p| p.tag != item.tag || p.heading) {
+                    if head && (reveal || prev.is_none_or(|p| p.tag != item.tag || p.heading)) {
                         p.text(
                             R::new(x + 122., row.y, 68., row.h),
                             &item.tag,
@@ -310,20 +334,33 @@ impl App {
                         );
                     }
                     let area = R::new(x + 186., row.y, row.w - 196., row.h);
-                    if item.heading || self.config.plain_text {
-                        matched_text(p, area, &item.title, Text::new(14., c), search.as_ref(), t);
+                    part.mark(
+                        p,
+                        R::new(area.x, area.y, area.w, h),
+                        item.title.len(),
+                        mix(t.background, t.accent, 0.48),
+                    );
+                    let mut render = Render {
+                        mono: &mut self.mono,
+                        theme: t,
+                        size: 14.,
+                        search: search.as_ref(),
+                        highlights: &mut highlights,
+                    };
+                    if item.heading {
+                        render.draw_command(p, area, &item.title, part.range());
                     } else {
-                        crate::rich::Render {
-                            mono: &mut self.mono,
-                            theme: t,
-                            size: 14.,
-                            search: search.as_ref(),
-                        }
-                        .draw(p, area, &item.title, item.kind);
+                        let kind = if self.config.plain_text {
+                            Kind::Plain
+                        } else {
+                            item.kind
+                        };
+                        render.draw_range(p, area, &item.title, kind, part.range(), &item.spans);
                     }
                 } else {
                     icon(p, "terminal", x + 19., row.cy(), t.muted);
                     matched_text(
+                        &mut self.mono,
                         p,
                         R::new(x + 48., row.y, row.w - 358., row.h),
                         &item.title,
@@ -357,7 +394,7 @@ impl App {
 
                     a.reload();
                 } else {
-                    a.detail = Some(a.scroll + j);
+                    a.detail = Some(part.index);
                     a.detail_scroll = 0;
                 }
                 return;

@@ -1,5 +1,5 @@
 use crate::{
-    config::{Entry, Profile},
+    config::{Entry, Profile, Protocol},
     files::{Browser, Reply, Request},
     session::{self, Event, Input, Link, Secret, Size},
 };
@@ -14,6 +14,16 @@ use std::{
     time::Instant,
 };
 use winit::event_loop::EventLoopProxy;
+
+// GNU ls in a C locale prints e.g. 考试 as $'\350\200\203\350\257\225'.
+// Detect an octal-escaped three-byte UTF-8 character only in shell quoting.
+// The text itself must remain literal in the screen, clipboard and archive.
+fn quoted_utf8(line: &str) -> bool {
+    static OCTAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\$'\\3[45][0-7](?:\\2[0-7]{2}){2}").unwrap()
+    });
+    line.contains("$'\\") && OCTAL.is_match(line)
+}
 
 pub const LEVELS: [&str; 5] = ["INFO", "WARN", "ERROR", "DEBUG", "TRACE"];
 pub fn level(text: &str) -> usize {
@@ -47,6 +57,54 @@ fn echoed_command(s: &str) -> Option<&str> {
     (!candidate.is_empty()).then_some(candidate)
 }
 
+/// A non-default run in the final VT row, indexed by UTF-8 byte offsets.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub fg: vt100::Color,
+    pub bg: vt100::Color,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub inverse: bool,
+    pub underline: bool,
+}
+impl Span {
+    fn append(spans: &mut Vec<Self>, cell: &vt100::Cell, start: usize, end: usize) {
+        let style = Self {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            inverse: cell.inverse(),
+            underline: cell.underline(),
+            ..Self::default()
+        };
+        if style == Self::default() {
+            return;
+        }
+        if let Some(prev) = spans.last_mut()
+            && prev.end == start
+            && *prev
+                == (Self {
+                    start: prev.start,
+                    end: prev.end,
+                    ..style
+                })
+        {
+            prev.end = end;
+            return;
+        }
+        spans.push(Self {
+            start,
+            end,
+            ..style
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct Line {
     pub id: u64,
@@ -54,6 +112,7 @@ pub struct Line {
     pub timestamp: Arc<str>,
     pub lane: u32,
     pub text: String,
+    pub spans: Vec<Span>,
     pub level: usize,
     pub heading: bool,
     pub kind: crate::rich::Kind,
@@ -96,7 +155,7 @@ pub struct Journal {
     raw_enter: bool,
 }
 impl Journal {
-    fn push(&mut self, text: String, heading: bool) {
+    fn push(&mut self, text: String, spans: Vec<Span>, heading: bool) {
         self.next += 1;
         if heading {
             self.unit = self.next;
@@ -138,6 +197,7 @@ impl Journal {
             timestamp: self.clock.as_ref().unwrap().1.clone(),
             lane: self.lane.max(1),
             text,
+            spans,
             level,
             heading,
             kind,
@@ -182,6 +242,7 @@ impl Journal {
         if self.read.issue == Some(old.id) {
             self.read.issue = None;
         }
+        self.read.breaks.evict(old.id);
         if self.read.hit == Some(old.id) {
             self.read.hit = None;
         }
@@ -200,7 +261,7 @@ impl Journal {
         self.rows.binary_search_by_key(&id, |row| row.id).is_ok()
     }
     pub fn command(&mut self, cmd: &str) {
-        self.push(cmd.into(), true);
+        self.push(cmd.into(), Vec::new(), true);
         self.awaiting_echo = true;
         self.raw_enter = false;
         self.selected = None;
@@ -209,6 +270,9 @@ impl Journal {
         }
     }
     pub fn record(&mut self, text: String) {
+        self.record_output(text, Vec::new());
+    }
+    fn record_output(&mut self, text: String, spans: Vec<Span>) {
         // The interactive shell can echo a submitted command, once. Never
         // suppress later output just because its suffix matches the command.
         if std::mem::take(&mut self.awaiting_echo)
@@ -224,11 +288,11 @@ impl Journal {
         if std::mem::take(&mut self.raw_enter)
             && let Some(command) = echoed_command(&text)
         {
-            self.push(command.into(), true);
+            self.push(command.into(), Vec::new(), true);
             self.selected = None;
             return;
         }
-        self.push(text, false);
+        self.push(text, spans, false);
     }
     pub fn group_text(&self, limit: usize) -> Result<String> {
         let unit = self.selected.unwrap_or(self.unit);
@@ -270,8 +334,14 @@ impl Journal {
 pub struct ShellEvents {
     pub reply: Vec<u8>,
     pub exit: Option<i32>,
+    discarded: usize,
 }
 impl vt100::Callbacks for ShellEvents {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate: bool) {
+        if !alternate {
+            self.discarded = self.discarded.saturating_add(1);
+        }
+    }
     fn unhandled_csi(
         &mut self,
         s: &mut vt100::Screen,
@@ -340,6 +410,7 @@ pub struct Terminal {
     pub parser: vt100::Parser<ShellEvents>,
     pub files: Browser,
     pub draft: String,
+    pub locale_hint: bool,
     pub suggest: Option<usize>,
     pub draft_backup: Option<String>,
     pub size: Size,
@@ -347,35 +418,141 @@ pub struct Terminal {
     pub running: Option<(String, Instant)>,
     link: Option<Link>,
     decoder: Option<Decoder>,
+    // Absolute row numbers include the rows which already left scrollback.
+    line_start: usize,
+    blanks: std::ops::Range<usize>,
     pub selection: Option<((u16, u16), (u16, u16))>,
 }
 fn nz(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap()
 }
-fn cursor_text(screen: &vt100::Screen, cols: u16) -> String {
-    let (row, _) = screen.cursor_position();
-    let mut start = row;
-    while start > 0 && screen.row_wrapped(start - 1) {
-        start -= 1;
+impl Terminal {
+    fn viewport_top(&self) -> usize {
+        self.parser.callbacks().discarded + self.parser.screen().scrollback_len()
     }
-    let mut text = String::with_capacity(usize::from(cols));
-    for r in start..=row {
-        for c in 0..cols {
-            if let Some(cell) = screen.cell(r, c) {
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                if cell.has_contents() {
-                    text.push_str(cell.contents());
+    fn cursor_row(&self) -> usize {
+        self.viewport_top() + usize::from(self.parser.screen().cursor_position().0)
+    }
+
+    fn cursor_line(&mut self) -> (usize, String, Vec<Span>) {
+        let top = self.viewport_top();
+        let cols = self.size.0;
+        let end = self.cursor_row();
+        let mut start = end;
+        let screen = self.parser.screen_mut();
+        let first = if self.blanks.is_empty() {
+            self.line_start
+        } else {
+            // A wrapped repaint can start inside the pending blank rows.
+            self.blanks.start
+        };
+        let lower = first.max(top - screen.scrollback_len());
+        let mut r = screen.cursor_position().0;
+        while start > lower {
+            let wide = screen.cell(r, 0).is_some_and(vt100::Cell::is_wide);
+            if r == 0 {
+                screen.set_scrollback(top - start + 1);
+            } else {
+                r -= 1;
+            }
+            // A wide glyph can wrap with one cell left over. vt100 doesn't
+            // flag that row, or rows scrolling off a one-line viewport.
+            if !screen.row_wrapped(r) {
+                let filled = |c| {
+                    screen
+                        .cell(r, c)
+                        .is_some_and(|v| v.has_contents() || v.is_wide_continuation())
+                };
+                let wrapped = if filled(cols - 1) {
+                    self.size.1 == 1
                 } else {
-                    text.push(' ');
+                    wide && cols > 1 && filled(cols - 2)
+                };
+                if !wrapped {
+                    break;
+                }
+            }
+            start -= 1;
+        }
+        let mut text = String::with_capacity(usize::from(cols));
+        let mut spans = Vec::new();
+        for absolute in start..=end {
+            // On the usual path the cursor row is already visible. Only
+            // very long rows need to move the VT viewport into history.
+            if absolute <= top && screen.scrollback() != top - absolute {
+                screen.set_scrollback(top - absolute);
+            }
+            let r = absolute.saturating_sub(top) as u16;
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let pos = text.len();
+                    if cell.has_contents() {
+                        text.push_str(cell.contents());
+                        Span::append(&mut spans, cell, pos, text.len());
+                    } else if absolute == end || c != cols - 1 {
+                        text.push(' ');
+                    }
                 }
             }
         }
+        text.truncate(text.trim_end().len());
+        text.shrink_to_fit();
+        spans.truncate(spans.partition_point(|span| span.start < text.len()));
+        if let Some(last) = spans.last_mut() {
+            last.end = last.end.min(text.len());
+            spans.shrink_to_fit();
+        }
+        (start, text, spans)
     }
-    text.truncate(text.trim_end().len());
-    text.shrink_to_fit();
-    text
+
+    fn flush_blanks(&mut self, log: &mut Journal, until: usize) {
+        if self.blanks.is_empty() {
+            return;
+        }
+        log.enter(self.lane);
+        for _ in self.blanks.start..self.blanks.end.min(until) {
+            log.record(String::new());
+        }
+        self.blanks = 0..0;
+    }
+    fn newline(&mut self, log: &mut Journal) {
+        let before = self.cursor_row();
+        let (start, text, spans) = self.cursor_line();
+        self.parser.process(b"\n");
+        let after = self.cursor_row();
+        // An LF in e.g. an OSC payload isn't a line feed on the screen.
+        if before == after && (text.is_empty() || self.cursor_line().1 == text) {
+            return;
+        }
+        self.line_start = after;
+        if text.is_empty() {
+            // A terminal can move back up and paint over an empty row.
+            // Hold at most one screen of pending blanks, even across reads.
+            if !self.blanks.is_empty() && before < self.blanks.end {
+                self.blanks.end = before;
+            }
+            if self.blanks.end != before || self.blanks.len() >= usize::from(self.size.1) {
+                self.flush_blanks(log, before);
+            }
+            if self.blanks.is_empty() {
+                self.blanks.start = before;
+            }
+            self.blanks.end = after;
+            return;
+        }
+        self.flush_blanks(log, start);
+        if !self.locale_hint
+            && self.profile.protocol == Protocol::Ssh
+            && !self.profile.gbk
+            && quoted_utf8(&text)
+        {
+            self.locale_hint = true;
+        }
+        log.record_output(text, spans);
+    }
 }
 impl Tab {
     #[cfg(test)]
@@ -416,6 +593,7 @@ impl Terminal {
             ),
             files: Browser::default(),
             draft: String::new(),
+            locale_hint: false,
             suggest: None,
             draft_backup: None,
             size: (96, 26),
@@ -423,6 +601,8 @@ impl Terminal {
             running: None,
             link: None,
             decoder,
+            line_start: 0,
+            blanks: 0..0,
             selection: None,
         }
     }
@@ -473,6 +653,7 @@ impl Terminal {
 impl Tab {
     pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
         if data == b"\r" && !self.parser.screen().alternate_screen() {
+            self.current.flush_blanks(&mut self.log, usize::MAX);
             self.log.raw_enter = true;
         }
         self.write(data)
@@ -485,6 +666,7 @@ impl Tab {
         self.current
             .write(self.current.encode(&format!("{cmd}\r")))?;
         let time = Local::now().format("%m-%d %H:%M:%S").to_string();
+        self.current.flush_blanks(&mut self.log, usize::MAX);
         self.log.command(cmd);
         self.running = Some((time.clone(), Instant::now()));
         self.draft.clear();
@@ -548,30 +730,35 @@ impl Terminal {
             bytes
         };
         let scroll = self.parser.screen().scrollback();
-        let before = self.parser.screen().scrollback_len();
+        let before = self.viewport_top();
         if scroll > 0 {
             self.parser.screen_mut().set_scrollback(0);
         }
         for part in bytes.split_inclusive(|b| *b == 10) {
             if let Some(rest) = part.strip_suffix(b"\n") {
                 self.parser.process(rest);
-                let screen = self.parser.screen();
-                if !screen.alternate_screen() {
-                    let text = cursor_text(screen, self.size.0);
-                    log.record(text);
+                if self.parser.screen().alternate_screen() {
+                    self.parser.process(b"\n");
+                } else {
+                    self.newline(log);
                 }
-                self.parser.process(b"\n");
             } else {
                 self.parser.process(part);
             }
         }
-        if let Some(rec) = &mut log.recording
-            && !self.parser.screen().alternate_screen()
+        if !self.parser.screen().alternate_screen()
+            && (log.recording.is_some() || !self.blanks.is_empty())
         {
-            rec.tail(self.lane, cursor_text(self.parser.screen(), self.size.0));
+            let (start, text, spans) = self.cursor_line();
+            if !text.is_empty() {
+                self.flush_blanks(log, start);
+            }
+            if let Some(rec) = &mut log.recording {
+                rec.tail(self.lane, text, spans);
+            }
         }
         if scroll > 0 {
-            let added = self.parser.screen().scrollback_len().saturating_sub(before);
+            let added = self.viewport_top().saturating_sub(before);
             self.parser.screen_mut().set_scrollback(scroll + added);
         }
         let reply = std::mem::take(&mut self.parser.callbacks_mut().reply);
@@ -631,11 +818,13 @@ impl Terminal {
                     }
                 }
                 Ok(Event::Closed(msg)) => {
+                    self.flush_blanks(log, usize::MAX);
                     self.status = Status::Closed(msg);
                     self.link = None;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(_) => {
+                    self.flush_blanks(log, usize::MAX);
                     self.status = Status::Closed("连接进程已退出".into());
                     self.link = None;
                 }
@@ -648,6 +837,32 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ssh_locale_hint_keeps_the_original_and_ignores_local_and_gbk() {
+        let line = r"''$'\350\200\203\350\257\225'";
+        for (profile, expected) in [
+            (Profile::default(), true),
+            (Profile::local(), false),
+            (
+                Profile {
+                    gbk: true,
+                    ..Profile::default()
+                },
+                false,
+            ),
+        ] {
+            let mut t = Tab::new(profile);
+            for byte in format!("\x1b[32m{line}\x1b[0m\r\n").bytes() {
+                t.feed(&[byte]);
+            }
+            assert_eq!(t.locale_hint, expected);
+            assert_eq!(t.log.rows[0].text, line);
+            assert!(t.parser.screen().contents().contains(line));
+        }
+        for ordinary in [r"\350\200\203", r"$'\033[32m'", r"$'\350\200'"] {
+            assert!(!quoted_utf8(ordinary));
+        }
+    }
     #[test]
     fn fragmented_utf8_redraw_and_fullscreen() {
         let mut t = Tab::new(Profile::local());
@@ -662,6 +877,88 @@ mod tests {
         t.feed(b"\x1b]133;D;42\x07");
         assert_eq!(t.parser.callbacks().exit, Some(42));
     }
+    #[test]
+    fn styled_line_tracks_final_cells_and_utf8_ranges() {
+        let mut t = Tab::new(Profile::local());
+        let source =
+            "进度 12%\r\x1b[2KOK \x1b[1;31m考试\x1b[0m: \x1b[3;4;7;48;2;1;2;3mX \x1b[0m\r\n";
+        for byte in source.as_bytes() {
+            t.feed(&[*byte]);
+        }
+        let row = t.log.rows.back().unwrap();
+        assert_eq!(row.text, "OK 考试: X");
+        assert_eq!(
+            row.spans,
+            vec![
+                Span {
+                    start: 3,
+                    end: 9,
+                    bold: true,
+                    fg: vt100::Color::Idx(1),
+                    ..Span::default()
+                },
+                Span {
+                    start: 11,
+                    end: 12,
+                    italic: true,
+                    underline: true,
+                    inverse: true,
+                    bg: vt100::Color::Rgb(1, 2, 3),
+                    ..Span::default()
+                },
+            ]
+        );
+        t.feed(b"plain\r\n");
+        assert!(t.log.rows.back().unwrap().spans.is_empty());
+    }
+
+    #[test]
+    fn cursor_repaint_and_osc_keep_real_blanks_only() {
+        let bytes = b"A\r\n\r\n\x1b[1A\rB\r\n\r\nC\x1b]0;title\ntext\x07\r\nD\r\n";
+        for chunk in [1, 5, bytes.len()] {
+            let mut t = Tab::new(Profile::local());
+            for part in bytes.chunks(chunk) {
+                t.feed(part);
+            }
+            assert_eq!(t.log.group_text(128).unwrap(), "A\nB\n\nC\nD");
+            assert_eq!(t.parser.screen().contents(), "A\nB\n\nC\nD");
+        }
+    }
+
+    #[test]
+    fn wrapped_wide_glyphs_and_scrolling_regions_keep_lines() {
+        for height in [1, 2, 3] {
+            let mut t = Tab::new(Profile::local());
+            t.size = (5, height);
+            t.parser.set_size(nz(height), nz(5));
+            t.feed(b"01234567890123456789\r\n");
+            assert_eq!(t.log.rows.back().unwrap().text, "01234567890123456789");
+            t.log.reset();
+            for _ in 0..3 {
+                t.feed("abcd\r\n\x1b[31m考试中\x1b[0m\r\n".as_bytes());
+            }
+            assert_eq!(t.log.rows.len(), 6);
+            for (i, row) in t.log.rows.iter().enumerate() {
+                if i % 2 == 0 {
+                    assert_eq!(row.text, "abcd");
+                } else {
+                    assert_eq!(row.text, "考试中");
+                    assert_eq!(row.spans.len(), 1);
+                    assert_eq!(row.spans[0].end, row.text.len());
+                }
+            }
+        }
+        let mut t = Tab::new(Profile::local());
+        t.size = (5, 3);
+        t.parser.set_size(nz(3), nz(5));
+        t.feed(b"A\r\n\r\n");
+        t.feed(b"\x1b[1Aabcdefghi\r\n");
+        assert_eq!(t.log.group_text(128).unwrap(), "A\nabcdefghi");
+        let mut t = Tab::new(Profile::local());
+        t.feed(b"\x1b[2;4r\x1b[4;1Hone\r\ntwo\r\ntwo\r\nthree\r\n");
+        assert_eq!(t.log.group_text(128).unwrap(), "one\ntwo\ntwo\nthree");
+    }
+
     #[test]
     fn filter_preserves_context_and_folding() {
         let mut j = Journal::default();

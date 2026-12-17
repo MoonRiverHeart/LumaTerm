@@ -357,9 +357,18 @@ fn ssh(
         sink.send(Event::Notice(format!("连接成功，系统未保存密码 · {e}")))?;
     }
     let mut ch = s.channel_session()?;
+    // RFC 8160 IUTF8 lets the remote line discipline erase whole characters.
+    // Only request LC_CTYPE for this channel. Servers can refuse environment
+    // requests and still provide a usable shell.
+    let utf8 = !p.gbk;
+    let mut modes = ssh2::PtyModes::new();
+    modes.set_boolean(42u8, utf8);
+    if utf8 {
+        let _ = ch.setenv("LC_CTYPE", "C.UTF-8");
+    }
     ch.request_pty(
         "xterm-256color",
-        None,
+        Some(modes),
         Some((size.0.into(), size.1.into(), 0, 0)),
     )?;
     ch.shell()?;
@@ -521,7 +530,7 @@ mod tests {
             None,
         );
         assert!(matches!(next(&l),Event::Closed(msg) if msg.contains("密钥已变化")));
-        let l = start(p, Secret::default(), None, (80, 24), None);
+        let l = start(p.clone(), Secret::default(), None, (80, 24), None);
         match next(&l) {
             Event::Verify(fp) => assert!(fp.starts_with("SHA256:")),
             Event::Closed(msg) => panic!("{msg}"),
@@ -533,6 +542,29 @@ mod tests {
             .unwrap();
         wait_for(&l, "SSH-ok");
         let temp = tempfile::tempdir().unwrap();
+        if std::env::var_os("TEST_UTF8_LOCALE").is_some() {
+            // The fixture starts with a C locale and accepts LC_CTYPE only.
+            // Use real ls quoting, without echoing the name in the command.
+            std::fs::write(temp.path().join("考试"), "").unwrap();
+            let path = temp.path().to_string_lossy().replace('\'', "'\\''");
+            let cmd = format!(
+                "printf charset=; locale charmap; command ls -1 --quoting-style=shell-escape '{path}'\r"
+            );
+            l.tx.send(Input::Data(cmd.into_bytes())).unwrap();
+            let mut tab = crate::terminal::Tab::new(p);
+            loop {
+                let Event::Output(bytes) = next(&l) else {
+                    panic!("SSH ended prematurely")
+                };
+                tab.feed(&bytes);
+                if tab.log.rows.iter().any(|row| row.text == "考试") {
+                    break;
+                }
+                assert!(!tab.parser.screen().contents().contains(r"\350\200\203"));
+            }
+            assert!(tab.log.rows.iter().any(|row| row.text == "charset=UTF-8"));
+            assert!(tab.parser.screen().contents().contains("考试"));
+        }
         let remote = temp.path().join("remote");
         let local = temp.path().join("local");
         std::fs::create_dir(&local).unwrap();

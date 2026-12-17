@@ -185,10 +185,6 @@ pub fn icon(p: &mut Painter, name: &str, x: f32, y: f32, c: Color) {
             frame(p, -7., -7., 11., 11., 5.5);
             line(p, &[(3., 3.), (8., 8.)]);
         }
-        "logo" => {
-            line(p, &[(-8., -6.), (-2., 0.), (-8., 6.)]);
-            line(p, &[(1., 6.), (9., 6.)]);
-        }
         "terminal" => {
             frame(p, -9., -7., 18., 14., 2.5);
             line(p, &[(-5., -3.), (-2., 0.), (-5., 3.)]);
@@ -479,6 +475,7 @@ impl Editor {
 
 /// Reveal the first hit even if it starts beyond the visible column.
 pub fn matched_text(
+    mono: &mut crate::mono::Mono,
     p: &mut Painter,
     area: R,
     value: &str,
@@ -487,11 +484,11 @@ pub fn matched_text(
     t: Theme,
 ) {
     let Some(re) = pattern else {
-        p.text(area, value, style);
+        mono.text(p, area, value, style);
         return;
     };
     let Some(first) = re.find(value) else {
-        p.text(area, value, style);
+        mono.text(p, area, value, style);
         return;
     };
     let mut start = 0;
@@ -534,5 +531,5 @@ pub fn matched_text(
         from = m.end();
         x += w;
     }
-    p.text(r, &value[start..], style);
+    mono.text(p, r, &value[start..], style);
 }

@@ -21,6 +21,12 @@ cargo run --locked --release -- --local
 
 第二条命令直接打开本地终端。默认使用系统 Shell，Windows 优先使用 PowerShell 7。可以用环境变量 `LUMATERM_SHELL` 指定可执行文件。
 
+### Windows 提示符和 SSH 中文
+
+LumaTerm 内置了常用 Git 分支、仓库和 Powerline 分隔符，兼容 [Oh My Posh](https://ohmyposh.dev/docs/installation/fonts)。如果主题使用了其他图标，可在 Windows 安装对应的 Nerd Font 并重启 LumaTerm。字体来源和许可见 [图标字体说明](desktop/fonts/NOTICE.txt)。
+
+SSH 连接默认使用 UTF-8。连接 Linux 时，程序会为当前通道请求 UTF-8 字符环境。若 `ls` 把“考试”显示为 `$'\350\200\203\350\257\225'`，说明远端已将文件名转义。检查连接的「终端编码」为 UTF-8 并重新连接。仍有转义时，可在远端运行 `locale charmap` 查看编码，用 `LC_ALL=C.UTF-8 ls` 临时验证。命令栏的「填入 UTF-8 修复命令」仅填写待确认的命令，执行后影响当前 Shell，不写入服务器配置。若远端没有 C.UTF-8，用 `locale -a` 中实际可用的 UTF-8 环境替换。旧设备使用 GBK 时请选择 GBK。
+
 ## 工作区
 
 首次启动可以选择是否自动保存输出。按标题栏的帮助按钮可查看当前页面的分步说明。点击标题栏左侧的小窗图标可展开、缩小或隐藏侧栏。拖动标题栏的空白处移动窗口，双击最大化或还原。关闭窗口时可选择最小化并保留连接。
@@ -40,9 +46,11 @@ cargo run --locked --release -- --local
 
 ### 本地自动排版
 
-日志和归档用相同的本地渲染逻辑。代码和堆栈用等宽字体，JSON 区分键、值与数字，日志标出级别，键值对、管道分隔表格、差异行和标题分别排版。识别基于输出特征和命令上下文，可能判断有误。点击日志右上角的「… → 切换原文」可以关闭排版。相邻行重复的时间和级别会自动收起，悬停可查看。点行尾箭头可查看长行，支持展开有效的单行 JSON。整个排版过程在本机完成。
+实时日志和归档按窗口宽度自动折行，左侧细线连接同一条记录的续行。点击任意一段可复制整条实时日志。搜索、计数和导出保留原始行边界。终端已有颜色、粗体、下划线、反显等样式时优先沿用，旧版归档中没有存储的样式无法补回。原始字节和纯文本导出不添加换行标记。
 
-[查看时间线标记](docs/timeline.png) · [查看归档排版](docs/archive.png)
+无终端样式的日志和归档使用相同的本地渲染逻辑。代码和堆栈用等宽字体，JSON 区分键、值与数字，日志标出级别，键值对、管道分隔表格、差异行和标题分别排版。识别基于输出特征和命令上下文，可能判断有误。点击日志右上角的「… → 切换原文」可以关闭排版。相邻行重复的时间和级别会自动收起，悬停可查看。点行尾箭头可查看长行，支持展开有效的单行 JSON。整个排版过程在本机完成。
+
+[查看折行和终端样式](docs/wrapped-output.png) · [查看时间线标记](docs/timeline.png) · [查看归档排版](docs/archive.png)
 
 ### 查找与回看
 
@@ -99,5 +107,7 @@ cargo test --release --locked scroll_and_ingest -- --ignored --nocapture
 最后一条命令使用合成输出测量解析 5 万行的耗时，以及 1180 × 768 下滚动时的离屏绘制耗时。结果不含显示器刷新和归档写入。
 
 测试包含跨重启的归档、分页和逐字节导出、时间线定位、本地 PTY、回环 Telnet、VT 重绘、配置导入、Luma UI 表单、命令联想、级别计数与暂停跟随。真实 SSH 测试默认跳过，只连接 127.0.0.1。使用临时 OpenSSH 服务、可写的本机临时目录和一次性密钥，设置 `TEST_PORT`、`TEST_USER`、`TEST_KEY` 后执行 `cargo test loopback_ssh -- --ignored`。
+
+Windows 构建会将多尺寸图标嵌入 EXE。macOS 上构建 release 后可用 `bash desktop/icons/bundle-macos.sh` 生成带图标的应用包。图标源文件和生成脚本在 [desktop/icons](desktop/icons/)。
 
 [MIT License](LICENSE)

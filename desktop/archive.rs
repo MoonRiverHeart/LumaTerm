@@ -1,7 +1,10 @@
 // The live VT grid is bounded; persistence never depends on its scrollback.
 // A single writer batches each frame. Independent SQLite readers use WAL
 // snapshots so a full-text scan or export cannot hold up the writer.
-use crate::{config::Protocol, terminal::Line};
+use crate::{
+    config::Protocol,
+    terminal::{Line, Span},
+};
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OpenFlags, params};
@@ -37,6 +40,7 @@ pub struct Item {
     pub id: Id,
     pub time: String,
     pub title: String,
+    pub spans: Vec<Span>,
     pub tag: String,
     pub heading: bool,
     pub kind: crate::rich::Kind,
@@ -46,6 +50,7 @@ pub struct Batch {
     pub raw: Vec<u8>,
     pub rows: Vec<Line>,
     pub tail: String,
+    tail_spans: Vec<Span>,
 }
 enum Action {
     Add(Id, String, String, String),
@@ -75,24 +80,31 @@ pub struct Recording {
     pub id: Id,
     sender: SyncSender<Action>,
     pub batch: Batch,
-    tails: std::collections::BTreeMap<u32, String>,
+    tails: std::collections::BTreeMap<u32, (String, Vec<Span>)>,
 }
 impl Recording {
-    pub fn tail(&mut self, lane: u32, text: String) {
-        self.tails.insert(lane, text);
-        self.batch.tail = self
-            .tails
-            .iter()
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(&n, s)| {
-                if n == 1 {
-                    s.clone()
-                } else {
-                    format!("[T{n}] {s}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+    pub fn tail(&mut self, lane: u32, text: String, spans: Vec<Span>) {
+        self.tails.insert(lane, (text, spans));
+        self.batch.tail.clear();
+        self.batch.tail_spans.clear();
+        for (&lane, (text, spans)) in &self.tails {
+            if text.is_empty() {
+                continue;
+            }
+            if !self.batch.tail.is_empty() {
+                self.batch.tail.push('\n');
+            }
+            if lane != 1 {
+                self.batch.tail.push_str(&format!("[T{lane}] "));
+            }
+            let offset = self.batch.tail.len();
+            self.batch.tail.push_str(text);
+            self.batch.tail_spans.extend(spans.iter().map(|s| Span {
+                start: s.start + offset,
+                end: s.end + offset,
+                ..*s
+            }));
+        }
     }
     pub fn mark(&mut self, line: u64, flag: usize, note: String) {
         self.flush();
@@ -116,6 +128,7 @@ impl Drop for Recording {
 pub struct Archive {
     pub query: Query,
     pub rows: Vec<Item>,
+    pub layout: crate::wrapping::Layout,
     pub scroll: usize,
     pub title: String,
     pub error: Option<String>,
@@ -186,10 +199,14 @@ fn init(path: &Path) -> Result<Connection> {
         ("flag", "INTEGER"),
         ("note", "TEXT"),
         ("syntax", "TEXT"),
+        ("spans", "BLOB"),
     ] {
         if !tx.column_exists(None, "output", name)? {
             tx.execute_batch(&format!("ALTER TABLE output ADD COLUMN {name} {kind}"))?;
         }
+    }
+    if !tx.column_exists(None, "sessions", "tail_spans")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN tail_spans BLOB")?;
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS command_seq ON output(session,seq) WHERE heading=1",
@@ -197,10 +214,85 @@ fn init(path: &Path) -> Result<Connection> {
     tx.commit()?;
     Ok(db)
 }
+// No payload for unstyled rows. Each sparse run is four little-endian
+// u32s (start, end, foreground, background) and a bit field. Keep palette
+// indices distinct from RGB so theme changes still apply on replay.
+const RUN_BYTES: usize = 17;
+fn color_code(color: vt100::Color) -> u32 {
+    match color {
+        vt100::Color::Default => 0,
+        vt100::Color::Idx(i) => u32::from(i) + 1,
+        vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([1, r, g, b]),
+    }
+}
+fn decode_color(code: u32) -> vt100::Color {
+    match code.to_be_bytes() {
+        [1, r, g, b] => vt100::Color::Rgb(r, g, b),
+        _ if (1..=256).contains(&code) => vt100::Color::Idx((code - 1) as u8),
+        _ => vt100::Color::Default,
+    }
+}
+fn encode_spans(spans: &[Span]) -> Option<Vec<u8>> {
+    if spans.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(spans.len() * RUN_BYTES);
+    for span in spans {
+        for word in [
+            span.start as u32,
+            span.end as u32,
+            color_code(span.fg),
+            color_code(span.bg),
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.push(
+            span.bold as u8
+                | (span.dim as u8) << 1
+                | (span.italic as u8) << 2
+                | (span.inverse as u8) << 3
+                | (span.underline as u8) << 4,
+        );
+    }
+    Some(bytes)
+}
+fn decode_spans(value: rusqlite::types::ValueRef<'_>, text: &str) -> Vec<Span> {
+    let Ok(bytes) = value.as_blob() else {
+        return Vec::new();
+    };
+    let (runs, remainder) = bytes.as_chunks::<RUN_BYTES>();
+    if !remainder.is_empty() || runs.len() > text.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::with_capacity(runs.len());
+    let mut previous_end = 0;
+    for run in runs {
+        let word = |i: usize| u32::from_le_bytes(run[i..i + 4].try_into().unwrap());
+        let (start, end) = (word(0) as usize, word(4) as usize);
+        // A legacy or malformed style payload must never hide its plain text.
+        if start < previous_end || start >= end || text.get(start..end).is_none() {
+            return Vec::new();
+        }
+        let flags = run[16];
+        spans.push(Span {
+            start,
+            end,
+            fg: decode_color(word(8)),
+            bg: decode_color(word(12)),
+            bold: flags & 1 != 0,
+            dim: flags & 2 != 0,
+            italic: flags & 4 != 0,
+            inverse: flags & 8 != 0,
+            underline: flags & 16 != 0,
+        });
+        previous_end = end;
+    }
+    spans
+}
 fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
     let tx = db.transaction()?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO output(session,time,heading,level,text,seq,lane,syntax) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO output(session,time,heading,level,text,seq,lane,syntax,spans) VALUES(?,?,?,?,?,?,?,?,?)",
     )?;
     let count = batch.rows.len() as i64;
     for line in batch.rows {
@@ -217,7 +309,8 @@ fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
                 crate::rich::Kind::Add => Some("add"),
                 crate::rich::Kind::Remove => Some("remove"),
                 _ => None,
-            }
+            },
+            encode_spans(&line.spans),
         ])?;
     }
     drop(insert);
@@ -228,8 +321,8 @@ fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
         )?;
     }
     tx.execute(
-        "UPDATE sessions SET tail=?,lines=lines+? WHERE id=?",
-        params![batch.tail, count, id],
+        "UPDATE sessions SET tail=?,tail_spans=?,lines=lines+? WHERE id=?",
+        params![batch.tail, encode_spans(&batch.tail_spans), count, id],
     )?;
     tx.commit()?;
     Ok(())
@@ -296,7 +389,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
             (0, q.cursor.unwrap_or(Id::MAX))
         };
         let sql = format!(
-            "SELECT id,time,text,heading,level,lane,flag,note,syntax FROM output
+            "SELECT id,time,text,heading,level,lane,flag,note,syntax,spans FROM output
             WHERE session=?1 AND id BETWEEN ?2 AND ?3 {filter}
             ORDER BY id {direction} LIMIT ?4"
         );
@@ -314,14 +407,20 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                 Some("remove") => Kind::Remove,
                 _ => crate::rich::detect(&title),
             };
+            let mut spans = decode_spans(row.get_ref(9)?, &title);
             if let Some(flag) = row.get::<_, Option<u32>>(6)?
                 && flag != 0
             {
-                title = format!(
-                    "{} {}  ·  {title}",
+                let prefix = format!(
+                    "{} {}  ·  ",
                     crate::timeline::symbol(flag as usize),
                     row.get::<_, String>(7)?
                 );
+                for span in &mut spans {
+                    span.start += prefix.len();
+                    span.end += prefix.len();
+                }
+                title.insert_str(0, &prefix);
             }
             let lane = row.get::<_, Option<u32>>(5)?.unwrap_or(1);
             let label = if heading {
@@ -338,6 +437,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                     .unwrap_or(&time)
                     .into(),
                 title,
+                spans,
                 heading,
                 tag: if lane > 1 {
                     format!("T{lane} {label}")
@@ -352,9 +452,15 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
             let n = items.len().min(PAGE);
             items[..n].reverse();
             if q.cursor.is_none() && !q.headings && q.from.is_empty() && q.to.is_empty() {
-                let tail = db.query_row("SELECT tail FROM sessions WHERE id=?", [id], |row| {
-                    row.get::<_, String>(0)
-                })?;
+                let (tail, spans) = db.query_row(
+                    "SELECT tail,tail_spans FROM sessions WHERE id=?",
+                    [id],
+                    |row| {
+                        let text = row.get::<_, String>(0)?;
+                        let spans = decode_spans(row.get_ref(1)?, &text);
+                        Ok((text, spans))
+                    },
+                )?;
                 if !tail.is_empty()
                     && (q.levels == 0 || q.levels & (1 << crate::terminal::level(&tail)) != 0)
                     && crate::filters::pattern(&q.text, q.regex)?
@@ -367,6 +473,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                             time: String::new(),
                             kind: crate::rich::detect(&tail),
                             title: tail,
+                            spans,
                             tag: "末行".into(),
                             heading: false,
                         },
@@ -386,6 +493,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                 id: r.get(0)?,
                 time: r.get(1)?,
                 title: r.get(2)?,
+                spans: Vec::new(),
                 heading: false,
                 kind: crate::rich::Kind::Plain,
                 tag: format!("{}  ·  {} 行", r.get::<_, String>(3)?, r.get::<_, i64>(4)?),
@@ -636,6 +744,7 @@ impl Archive {
         self.detail = None;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.rows.clear();
+        self.layout = Default::default();
         self.scroll = 0;
         self.next = None;
         self.busy = self.worker.as_ref().is_some_and(|w| {
@@ -739,6 +848,7 @@ impl Archive {
                                 self.next = rows.pop().map(|row| row.id);
                             }
                             self.rows = rows;
+                            self.layout = Default::default();
                             if self.query.session.is_some() && self.query.start.is_none() {
                                 self.scroll = usize::MAX;
                             }
@@ -856,6 +966,80 @@ fn open_file(path: &Path, dest: Destination) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{config::Profile, terminal::Tab};
+    #[test]
+    fn styled_archive_and_multilane_tail_keep_offsets_and_plain_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styles.sqlite3");
+        let source = "\x1b[1;31m考试\x1b[0m OK\r\nplain\r\n\x1b[2;38;2;9;8;7m末";
+        let id;
+        {
+            let store = Archive::open(path.clone(), None);
+            let mut t = Tab::new(Profile::local());
+            t.log.recording = store.record(&t.title, t.profile.protocol);
+            id = t.log.recording.as_ref().unwrap().id;
+            t.feed(source.as_bytes());
+            t.log.recording.as_mut().unwrap().tail(
+                2,
+                "B".into(),
+                vec![Span {
+                    start: 0,
+                    end: 1,
+                    fg: vt100::Color::Idx(255),
+                    ..Span::default()
+                }],
+            );
+        }
+        let db = init(&path).unwrap();
+        let query = Query {
+            session: Some(id),
+            ..Query::default()
+        };
+        let rows = page(&db, &query).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].title, "考试 OK");
+        assert_eq!(
+            rows[0].spans,
+            [Span {
+                start: 0,
+                end: 6,
+                bold: true,
+                fg: vt100::Color::Idx(1),
+                ..Span::default()
+            }]
+        );
+        assert!(rows[1].spans.is_empty());
+        assert_eq!(rows[2].title, "末\n[T2] B");
+        assert_eq!(
+            rows[2].spans,
+            [
+                Span {
+                    start: 0,
+                    end: 3,
+                    dim: true,
+                    fg: vt100::Color::Rgb(9, 8, 7),
+                    ..Span::default()
+                },
+                Span {
+                    start: 9,
+                    end: 10,
+                    fg: vt100::Color::Idx(255),
+                    ..Span::default()
+                }
+            ]
+        );
+        let raw = dir.path().join("raw.bin");
+        export(&db, id, &raw, true, None).unwrap();
+        assert_eq!(fs::read(&raw).unwrap(), source.as_bytes());
+        let text = dir.path().join("out.txt");
+        export(&db, id, &text, false, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(text).unwrap(),
+            "考试 OK\nplain\n末\n[T2] B"
+        );
+        db.execute("UPDATE output SET spans=x'0000' WHERE session=?", [id])
+            .unwrap();
+        assert!(page(&db, &query).unwrap()[0].spans.is_empty());
+    }
     #[test]
     fn reopen_after_eviction_clear_and_disconnect() {
         let dir = tempfile::tempdir().unwrap();
@@ -1036,5 +1220,6 @@ mod tests {
         .unwrap();
         assert_eq!(result[0].id, 23);
         assert_eq!(result[0].title, "host: kept");
+        assert!(result[0].spans.is_empty());
     }
 }

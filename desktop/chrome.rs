@@ -12,6 +12,9 @@ use std::{
 };
 
 pub const HEIGHT: f32 = 44.;
+static LOGO: std::sync::LazyLock<Pixmap> = std::sync::LazyLock::new(|| {
+    Pixmap::decode_png(include_bytes!("icons/LumaTerm.png")).expect("embedded LumaTerm icon")
+});
 pub enum WindowOp {
     Min,
     Zoom,
@@ -27,7 +30,7 @@ pub struct Chrome {
     pub secret: Option<Secret>,
     pub marker: Option<(u64, usize, String)>,
     pub zoomed: bool,
-    pub inspect: Option<(String, crate::rich::Kind, usize)>,
+    pub inspect: Option<(String, crate::rich::Kind, usize, Vec<crate::terminal::Span>)>,
     pub levels: bool,
 }
 fn decode(path: &Path) -> Result<Pixmap> {
@@ -109,18 +112,7 @@ impl App {
         let t = ui.theme;
         fill(ui, R::new(0., 0., b.w, HEIGHT), 0., t.surface);
         rule(ui, R::new(0., HEIGHT - 1., b.w, 1.));
-        fill(ui, R::new(16., 9., 26., 26.), 8., t.accent);
-        icon(
-            &mut ui.paint,
-            "logo",
-            29.,
-            22.,
-            if self.config.light {
-                0xffffff
-            } else {
-                0x111824
-            },
-        );
+        ui.paint.image_fit(R::new(14., 7., 30., 30.), &LOGO);
         bold(ui, R::new(52., 0., 100., HEIGHT), "LumaTerm", 16., t.text);
         if !self.chrome.welcome {
             let side = R::new(151., 5., 36., 34.);
@@ -220,22 +212,9 @@ impl App {
             ui.paint
                 .line(&path, 1.7, mix(t.background, t.accent, 0.42 + 0.45 * k));
         }
-        fill(ui, R::new(x - 40., y - 40., 80., 80.), 22., t.accent);
-        let c = if self.config.light {
-            0xffffff
-        } else {
-            t.background
-        };
-        ui.paint.line(
-            &[(x - 20., y - 15.), (x - 6., y), (x - 20., y + 15.)],
-            4.5,
-            c,
-        );
-        ui.paint.line(
-            &[(x + 1., y + 15.), (x + 22. * (k * 2.).min(1.), y + 15.)],
-            4.5,
-            c,
-        );
+        let edge = 80. + 6. * (k * std::f32::consts::PI).sin();
+        ui.paint
+            .image_fit(R::new(x - edge * 0.5, y - edge * 0.5, edge, edge), &LOGO);
         ui.paint.text(
             R::new(0., y + 94., b.w, 45.),
             "LumaTerm",

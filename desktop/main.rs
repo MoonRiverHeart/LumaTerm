@@ -17,12 +17,14 @@ mod recordings;
 mod rich;
 mod session;
 mod switcher;
+mod symbols;
 mod telnet;
 mod terminal;
 mod timeline;
 mod views;
 mod widgets;
 mod workspace;
+mod wrapping;
 
 use app::{App, Confirm, Page};
 use luma_ui::{Context, Event, Pixmap};
@@ -35,7 +37,7 @@ use winit::{
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{Window, WindowId},
+    window::{Icon, Window, WindowId},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -54,6 +56,22 @@ struct Desktop {
     mods: ModifiersState,
     err: Option<Box<dyn std::error::Error>>,
     last_click: Option<(Instant, [f32; 2])>,
+}
+
+fn app_icon() -> Option<Icon> {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        // Resource 1 contains the multi-resolution icon embedded by build.rs.
+        if let Ok(icon) = Icon::from_resource(1, None) {
+            return Some(icon);
+        }
+    }
+    let rgba = image::load_from_memory(include_bytes!("icons/LumaTerm.png"))
+        .ok()?
+        .into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Icon::from_rgba(rgba.into_raw(), width, height).ok()
 }
 
 fn main() -> Result<()> {
@@ -488,11 +506,18 @@ impl Desktop {
         Ok(())
     }
     fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let icon = app_icon();
         let attrs = Window::default_attributes()
+            .with_window_icon(icon.clone())
             .with_title("LumaTerm")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1180, 768))
             .with_min_inner_size(LogicalSize::new(920, 690));
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_taskbar_icon(icon)
+        };
         let win = Rc::new(events.create_window(attrs)?);
         let ctx = softbuffer::Context::new(win.clone())?;
         let surface = Surface::new(&ctx, win.clone())?;
@@ -574,4 +599,15 @@ fn backdrop(pix: &Pixmap) -> Option<Pixmap> {
         }
     }
     Some(image)
+}
+
+#[test]
+fn application_icon_loads_without_external_files() {
+    assert!(app_icon().is_some());
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        // The PNG fallback must not mask a missing EXE resource.
+        assert!(Icon::from_resource(1, None).is_ok());
+    }
 }

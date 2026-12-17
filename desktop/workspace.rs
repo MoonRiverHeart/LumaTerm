@@ -293,10 +293,24 @@ impl App {
         if tab.status != Status::Live {
             return;
         }
+        // Stage the fixed command for review only. Never inject shell input
+        // in response to remote output or replace an existing draft.
+        let hint =
+            tab.locale_hint && tab.draft.is_empty() && !tab.parser.screen().alternate_screen();
+        if hint && btn(ui, R::new(r.x, r.y, 164., 40.), "填入 UTF-8 修复命令") {
+            let tab = &mut self.tabs[self.active];
+            tab.locale_hint = false;
+            tab.draft = "export LC_ALL=C.UTF-8; locale charmap".into();
+            tab.suggest = None;
+            tab.draft_backup = None;
+            self.editor.focus("draft");
+            return;
+        }
+        let offset = if hint { 172. } else { 0. };
         self.editor.field(
             ui,
             "draft",
-            R::new(r.x, r.y, r.w - 166., 40.),
+            R::new(r.x + offset, r.y, r.w - 166. - offset, 40.),
             &tab.draft,
             "输入命令",
         );
@@ -461,8 +475,17 @@ impl App {
                     fill(ui, rect, 0., bg);
                 }
                 if cell.has_contents() {
-                    self.mono
-                        .draw(&mut ui.paint, rect, cell.contents(), fs, fg, cell.bold());
+                    self.mono.draw_styled(
+                        &mut ui.paint,
+                        rect,
+                        cell.contents(),
+                        fs,
+                        fg,
+                        crate::mono::Face {
+                            bold: cell.bold(),
+                            italic: cell.italic(),
+                        },
+                    );
                 }
                 if cell.underline() {
                     fill(ui, R::new(rect.x, rect.bottom() - 2., rect.w, 1.), 0., fg);
@@ -756,10 +779,21 @@ impl App {
             // Restore the command's full geometry before anchoring the viewport.
             results = log.results(only).expect("the same or a cleared filter");
         }
-        let visible = log.visible_while_paused(&results.rows);
         let pattern = &results.pattern;
         let end = area.right();
         let fs = self.config.font_size as f32;
+        let mut layout = results.layout.borrow_mut();
+        let columns = ((area.w - 182.) / crate::rich::cell_width(fs)).floor() as usize;
+        layout.live(columns, &results.rows, &log.rows, &mut log.read.breaks);
+        let logical = log.visible_while_paused(&results.rows);
+        let visible = if logical.len() == results.rows.len() {
+            &layout.parts[..]
+        } else {
+            let limit = logical.last().map_or(0, |&last| {
+                layout.parts.partition_point(|part| part.index <= last)
+            });
+            &layout.parts[..limit]
+        };
         let h = fs + self.config.spacing as f32 + 5.;
         let cap = (area.h / h) as usize;
         let delta = if area.contains(self.editor.mouse) {
@@ -774,7 +808,7 @@ impl App {
         }
         let max = visible.len().saturating_sub(cap);
         let was_paused = log.read.top.is_some();
-        let first = log.first_row(visible, cap, delta);
+        let first = log.first_piece(visible, cap, delta);
         if was_paused != log.read.top.is_some() {
             ui.request_redraw();
         }
@@ -807,11 +841,14 @@ impl App {
             return;
         }
         let mut copied = None;
-        for (j, &i) in visible.iter().skip(first).take(cap).enumerate() {
+        let mut highlights = crate::rich::Highlights::default();
+        for (j, &part) in visible.iter().skip(first).take(cap).enumerate() {
+            let i = part.index;
             let row = &log.rows[i];
+            let head = part.start == 0 || j == 0;
             let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
             use crate::rich::{Kind, Render};
-            let kind = if self.config.plain_text {
+            let kind = if self.config.plain_text || !row.spans.is_empty() {
                 Kind::Plain
             } else {
                 row.kind
@@ -846,35 +883,32 @@ impl App {
                     if selected {
                         p.rounded(R::new(x, a.y + 1., 3., h - 2.), 1., t.accent);
                     }
-                    p.text(
-                        R::new(x + 9., a.y, 86., h),
-                        &crate::filters::clock(row),
-                        Text::new(12., t.muted),
-                    );
-                    p.text(
-                        R::new(x + 95., a.y, 35., h),
-                        if folded { "+" } else { "−" },
-                        Text::new(16., t.accent),
-                    );
-                    let mut label = R::new(x + 127., a.y, a.w - 135., h);
-                    if i == 0
-                        && let Some(next) = log.rows.get(1)
-                        && next.id > row.id + 1
-                    {
-                        let gap = format!("前 {} 行已移出实时区", next.id - row.id - 1);
-                        let font = Text::new(12., t.muted);
-                        let width = p.measure(&gap, font) + 4.;
-                        label.w -= width + 8.;
-                        p.text(R::new(a.right() - width - 8., a.y, width, h), &gap, font);
+                    if head {
+                        let gap = log
+                            .rows
+                            .get(1)
+                            .filter(|next| i == 0 && next.id > row.id + 1);
+                        let stamp = gap.map_or_else(
+                            || crate::filters::clock(row),
+                            |next| format!("已移出 {} 行", next.id - row.id - 1).into(),
+                        );
+                        p.text(R::new(x + 9., a.y, 90., h), &stamp, Text::new(12., t.muted));
+                        p.text(
+                            R::new(x + 105., a.y, 21., h),
+                            if folded { "+" } else { "−" },
+                            Text::new(16., t.accent),
+                        );
                     }
-                    matched_text(
-                        p,
-                        label,
-                        &row.text,
-                        Text::new(fs, t.accent).bold(),
-                        pattern.as_ref(),
-                        t,
-                    );
+                    let label = R::new(x + 143., a.y, a.w - 174., h);
+                    part.mark(p, label, row.text.len(), mix(t.soft, t.accent, 0.56));
+                    Render {
+                        mono: &mut self.mono,
+                        theme: t,
+                        size: fs,
+                        search: pattern.as_ref(),
+                        highlights: &mut highlights,
+                    }
+                    .draw_command(p, label, &row.text, part.range());
                 }) {
                     if log.query.is_empty() && log.filter == 0 {
                         if folded {
@@ -900,9 +934,9 @@ impl App {
                     );
                 }
             }) {
-                self.chrome.inspect = Some((row.text.clone(), kind, 0));
+                self.chrome.inspect = Some((row.text.clone(), kind, 0, row.spans.clone()));
             }
-            let prev = (j > 0).then(|| &log.rows[visible[first + j - 1]]);
+            let prev = (j > 0).then(|| &log.rows[visible[first + j - 1].index]);
             let same_time =
                 prev.is_some_and(|old| old.lane == row.lane && old.timestamp == row.timestamp);
             let repeated = prev.is_some_and(|old| {
@@ -933,14 +967,14 @@ impl App {
                 }
                 let highlight =
                     hover || hit || a.contains(self.editor.mouse) || matches!(row.level, 1 | 2);
-                if highlight || !same_time {
+                if head && (highlight || !same_time) {
                     p.text(
                         R::new(x + 8., a.y, 70., h),
                         &crate::filters::clock(row),
                         Text::new(11.5, t.muted),
                     );
                 }
-                if highlight || !repeated {
+                if head && (highlight || !repeated) {
                     let tag = if row.level == 0 {
                         kind.badge().unwrap_or(LEVELS[0])
                     } else {
@@ -958,13 +992,15 @@ impl App {
                         t.background,
                     );
                 }
+                part.mark(p, body, row.text.len(), mix(t.background, t.accent, 0.48));
                 Render {
                     mono: &mut self.mono,
                     theme: t,
                     size: fs,
                     search: pattern.as_ref(),
+                    highlights: &mut highlights,
                 }
-                .draw(p, body, &row.text, kind);
+                .draw_range(p, body, &row.text, kind, part.range(), &row.spans);
             });
             if click {
                 log.peek = None;
@@ -1103,7 +1139,7 @@ impl App {
         }
     }
 }
-fn ansi(color: vt100::Color, default: u32) -> u32 {
+pub(crate) fn ansi(color: vt100::Color, default: u32) -> u32 {
     const COLORS: [u32; 16] = [
         0x252a33, 0xcf908d, 0x94b69b, 0xc5ae87, 0x91a8c3, 0xb5a2c0, 0x8eb5ba, 0xd4dbe5, 0x7a8497,
         0xe2aaa5, 0xaccdb1, 0xe0c8a1, 0xb3c5dd, 0xcbb9d7, 0xa8ced4, 0xffffff,

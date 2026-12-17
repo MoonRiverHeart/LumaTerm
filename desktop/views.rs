@@ -679,10 +679,15 @@ impl App {
                 ink(t, GOLD),
             );
         }
-        ui.at(
-            R::new(x + half + 16., row + if ssh { 29. } else { 58. }, half, 29.),
-            |ui| ui.checkbox("使用 GBK 编码", &mut p.gbk),
-        );
+        let enc_x = x + half + 16.;
+        let enc_y = row + if ssh { 0. } else { 44. };
+        sub(ui, R::new(enc_x, enc_y, half, 20.), "终端编码");
+        let mut encoding = usize::from(p.gbk);
+        if ui.at(R::new(enc_x, enc_y + 24., half, 37.), |ui| {
+            ui.segmented(&["UTF-8", "GBK"], &mut encoding)
+        }) {
+            p.gbk = encoding == 1;
+        }
         row += if ssh { gap + 8. } else { 115. };
         rule(ui, R::new(x, row, w, 1.));
         if let Some(i) = self.form.index {

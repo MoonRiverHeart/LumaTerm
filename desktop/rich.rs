@@ -1,9 +1,10 @@
 //! Presentation hints only. Never interpret log output as instructions.
-use crate::{mono::Mono, widgets::*};
-use luma_ui::{Color, Painter, Text, Theme, mix};
+use crate::widgets::*;
+use luma_ui::{Color, Theme};
 use regex::Regex;
 use std::sync::LazyLock;
-use unicode_width::UnicodeWidthChar;
+mod render;
+pub use render::{Highlights, Render, cell_width};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -232,186 +233,6 @@ fn keyword(word: &str) -> bool {
             | "SET"
     )
 }
-pub struct Render<'a> {
-    pub mono: &'a mut Mono,
-    pub theme: Theme,
-    pub size: f32,
-    pub search: Option<&'a Regex>,
-}
-impl Render<'_> {
-    pub fn draw(&mut self, p: &mut Painter, area: R, value: &str, kind: Kind) {
-        if area.w < 1. {
-            return;
-        }
-        let t = self.theme;
-        let size = self.size;
-        let style = Text::new(size, t.text);
-        if let Some(re) = self.search
-            && re.is_match(value)
-        {
-            matched_text(p, area, value, style, Some(re), t);
-            return;
-        }
-        match kind {
-            Kind::Plain => p.text(area, value, style),
-            Kind::Heading => p.text(
-                area,
-                value.trim_start_matches('#').trim_start(),
-                Text::new(size, t.accent).bold(),
-            ),
-            Kind::Table => {
-                let row = value.trim().trim_matches('|');
-                if row.chars().all(|v| " |:-+".contains(v)) {
-                    p.rounded(R::new(area.x, area.cy(), area.w, 1.), 0., t.border);
-                    return;
-                }
-                let cols = row.split('|').count();
-                if cols > 10 || area.w < cols as f32 * 50. {
-                    self.syntax(p, area, value, Kind::Columns);
-                    return;
-                }
-                let step = area.w / cols as f32;
-                for (i, col) in row.split('|').enumerate() {
-                    let x = area.x + step * i as f32;
-                    if i > 0 {
-                        p.rounded(R::new(x - 7., area.y + 2., 1., area.h - 4.), 0., t.border);
-                    }
-                    let col = col.trim();
-                    let style = if i == 0 {
-                        Text::new(size, t.accent).bold()
-                    } else if col.parse::<f64>().is_ok() {
-                        Text::new(size, ink(t, GOLD)).right()
-                    } else {
-                        style
-                    };
-                    p.text(R::new(x, area.y, step - 16., area.h), col, style);
-                }
-            }
-            Kind::Pair => {
-                if let Some((key, val)) = value.split_once([':', '：', '=']) {
-                    let offset = (area.w * 0.36).min(200.);
-                    if p.measure(key, style) + 10. < offset {
-                        p.text(
-                            R::new(area.x, area.y, offset - 6., area.h),
-                            key.trim(),
-                            Text::new(size, t.accent),
-                        );
-                        p.text(
-                            R::new(area.x + offset, area.y, area.w - offset, area.h),
-                            val.trim_start(),
-                            style,
-                        );
-                        return;
-                    }
-                }
-                p.text(area, value, style);
-            }
-            _ => self.syntax(p, area, value, kind),
-        }
-    }
-    fn syntax(&mut self, p: &mut Painter, area: R, line: &str, kind: Kind) {
-        let t = self.theme;
-        let fs = (self.size - 0.5).max(11.);
-        let cw = (fs * 0.605).round();
-        let mut x = area.x;
-        if matches!(kind, Kind::Add | Kind::Remove | Kind::Code | Kind::Json) {
-            p.rounded(
-                area,
-                2.,
-                mix(
-                    t.background,
-                    kind.color(t),
-                    if matches!(kind, Kind::Add | Kind::Remove) {
-                        0.095
-                    } else {
-                        0.033
-                    },
-                ),
-            );
-        }
-        let line = &line[..line.floor_char_boundary(8192)];
-        let ellipsis = unicode_width::UnicodeWidthStr::width(line) as f32 * cw > area.w;
-        let edge = if ellipsis {
-            area.right() - 16.
-        } else {
-            area.right()
-        };
-        if ellipsis {
-            p.text(
-                R::new(edge, area.y, 16., area.h),
-                "…",
-                Text::new(13., t.muted),
-            );
-        }
-        for token in TOKENS.find_iter(line) {
-            let v = token.as_str();
-            let after = line[token.end()..].trim_start();
-            let mut bold = false;
-            let color = if matches!(kind, Kind::Add | Kind::Remove) {
-                kind.color(t)
-            } else if kind == Kind::Columns {
-                t.text
-            } else if v.starts_with("//") || v.starts_with('#') {
-                t.muted
-            } else if v.starts_with(['"', '\'']) {
-                if after.starts_with(':') {
-                    t.accent
-                } else {
-                    ink(t, 0x9bb8ac)
-                }
-            } else if v.starts_with(|c: char| c.is_ascii_digit())
-                || matches!(v, "true" | "false" | "null" | "None" | "True" | "False")
-            {
-                if kind == Kind::Log && token.start() < 23 && line.contains(':') {
-                    t.muted
-                } else {
-                    ink(t, GOLD)
-                }
-            } else if kind == Kind::Log
-                && matches!(
-                    v,
-                    "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "FATAL" | "WARNING"
-                )
-            {
-                bold = true;
-                match v {
-                    "ERROR" | "FATAL" => ink(t, RED),
-                    "WARN" | "WARNING" => ink(t, GOLD),
-                    _ => t.accent,
-                }
-            } else if keyword(v) || after.starts_with(['(', '=', '!']) {
-                bold = keyword(v);
-                t.accent
-            } else if v.len() == 1 && "{}():,;[].<>".contains(v) {
-                t.muted
-            } else {
-                t.text
-            };
-            for ch in v.chars() {
-                let w = if ch == '\t' {
-                    4
-                } else {
-                    ch.width().unwrap_or(1)
-                };
-                let width = w as f32 * cw;
-                if x + width > edge {
-                    return;
-                }
-                if !ch.is_whitespace() && w > 0 {
-                    self.mono.draw(
-                        p,
-                        R::new(x, area.y, width, area.h),
-                        ch.encode_utf8(&mut [0; 4]),
-                        fs,
-                        color,
-                        bold,
-                    );
-                }
-                x += width;
-            }
-        }
-    }
-}
 pub fn format_detail(raw: &str, kind: Kind) -> String {
     if kind != Kind::Json
         || raw.len() > 65536
@@ -472,10 +293,14 @@ pub fn format_detail(raw: &str, kind: Kind) -> String {
 impl crate::app::App {
     pub fn inspect_line(&mut self, ui: &mut luma_ui::Ui, b: R) {
         let t = ui.theme;
-        let (value, kind, first) = self.chrome.inspect.as_mut().unwrap();
+        let (value, kind, first, spans) = self.chrome.inspect.as_mut().unwrap();
         let width = (b.w - 140.).min(800.);
-        let formatted = format_detail(value, *kind);
-        let lines = crate::library::wrap(&formatted, ((width - 54.) / 9.) as usize);
+        let formatted = if spans.is_empty() && *kind == Kind::Json {
+            std::borrow::Cow::Owned(format_detail(value, *kind))
+        } else {
+            std::borrow::Cow::Borrowed(value.as_str())
+        };
+        let lines = crate::wrapping::ranges(&formatted, ((width - 46.) / cell_width(15.)) as usize);
         let height = (lines.len() as f32 * 26. + 93.).clamp(151., b.h - 118.);
         let r = R::new(b.cx() - width / 2., b.cy() - height / 2., width, height);
         panel(ui, r);
@@ -502,18 +327,22 @@ impl crate::app::App {
         let body = R::new(r.x + 23., r.y + 65., r.w - 46., r.h - 86.);
         let count = (body.h / 26.) as usize;
         scroll(ui, body, first, lines.len(), count, self.editor.mouse);
-        for (i, v) in lines.iter().skip(*first).take(count).enumerate() {
+        let mut highlights = Highlights::default();
+        for (i, range) in lines.iter().skip(*first).take(count).enumerate() {
             Render {
                 mono: &mut self.mono,
+                highlights: &mut highlights,
                 theme: t,
                 size: 15.,
                 search: None,
             }
-            .draw(
+            .draw_range(
                 &mut ui.paint,
-                R::new(body.x, body.y + i as f32 * 26., body.w - 6., 26.),
-                v,
+                R::new(body.x, body.y + i as f32 * 26., body.w, 26.),
+                &formatted,
                 *kind,
+                range.clone(),
+                spans,
             );
         }
     }
