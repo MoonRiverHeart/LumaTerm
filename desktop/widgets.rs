@@ -375,7 +375,7 @@ impl Editor {
         self.fields.push(id);
         let t = ui.theme;
         let active = self.focus == id;
-        let mask = matches!(id, "secret" | "lane_secret");
+        let mask = matches!(id, "secret" | "lane_secret" | "retry_secret");
         let masked;
         let value = if mask {
             masked = "•".repeat(s.chars().count());

@@ -38,7 +38,6 @@ pub struct Form {
     pub secret: Secret,
     pub port: String,
     pub index: Option<usize>,
-    pub reconnect: Option<usize>,
 }
 pub struct App {
     pub chrome: crate::chrome::Chrome,
@@ -161,8 +160,14 @@ impl App {
         if let Some(message) = self.archive.poll() {
             self.notice(message);
         }
+        let can_focus =
+            self.page == Page::Session && !self.overlay() && self.editor.focus.is_empty();
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let prompted = tab.retry_input.is_some();
             let update = tab.poll();
+            if !prompted && tab.retry_input.is_some() && idx == self.active && can_focus {
+                self.editor.focus("retry_secret");
+            }
             if self.page == Page::Session && idx == self.active && !self.switcher.open {
                 tab.unread = 0;
             }
@@ -264,13 +269,13 @@ impl App {
                 forget(old)?;
             }
             self.config.connections[index] = p.clone();
-        } else if self.form.reconnect.is_none() {
+        } else {
             self.config.connections.push(p.clone());
         }
         self.save();
         if open {
             let secret = std::mem::take(&mut self.form.secret);
-            self.open(p, secret, self.form.reconnect);
+            self.open(p, secret);
         } else {
             self.page(Page::Home);
         }
@@ -281,69 +286,77 @@ impl App {
         if p.protocol == Protocol::Ssh && p.auth != Auth::Agent && !p.remember {
             self.form(p, Some(index));
         } else {
-            self.open(p, Secret::default(), None);
+            self.open(p, Secret::default());
         }
     }
-    pub fn open(&mut self, p: Profile, secret: Secret, replace: Option<usize>) {
+    fn open(&mut self, p: Profile, secret: Secret) {
         self.remember_draft();
-        // An edited connection must not inherit another endpoint's lanes,
-        // recording or one-shot checkpoint.
-        let replace = replace.filter(|&i| self.tabs[i].profile == p);
         let mut tab = Tab::with_history(p, self.config.long_scrollback);
-        if let Some(i) = replace {
-            tab.title = self.tabs[i].title.clone();
-        } else {
-            let mut ordinal = 1;
-            while self.tabs.iter().any(|t| t.title == tab.title) {
-                ordinal += 1;
-                tab.title = format!("{} · {ordinal}", tab.profile.name);
-            }
+        let mut ordinal = 1;
+        while self.tabs.iter().any(|t| t.title == tab.title) {
+            ordinal += 1;
+            tab.title = format!("{} · {ordinal}", tab.profile.name);
         }
         let fp = self
             .config
             .fingerprints
             .get(&tab.profile.endpoint())
             .cloned();
-        if let Some(i) = replace {
-            let prev = &self.tabs[i].current;
-            if matches!(prev.status, Status::Closed(_)) {
-                tab.current
-                    .restore_screen(prev.size, 0, &prev.capture(), true);
-            }
-        }
         tab.start(secret, fp, self.wake.clone());
-        if replace.is_none() && self.config.record_output {
+        if self.config.record_output {
             tab.log.recording = self.archive.record_profile(&tab.title, &tab.profile);
         }
-        if let Some(i) = replace {
-            let previous = &mut self.tabs[i];
-            tab.current.lane = previous.current.lane;
-            tab.others = std::mem::take(&mut previous.others);
-            tab.next_lane = previous.next_lane;
-            tab.log = std::mem::take(&mut previous.log);
-            tab.log.command("重新连接");
-            self.tabs[i] = tab;
-            self.active = i;
-        } else {
-            self.active = self.tabs.len();
-            self.tabs.push(tab);
-        }
+        self.active = self.tabs.len();
+        self.tabs.push(tab);
         self.tab_scroll = self.active.saturating_sub(4);
         self.page(Page::Session);
     }
     pub fn local(&mut self) {
-        self.open(Profile::local(), Secret::default(), None);
+        self.open(Profile::local(), Secret::default());
     }
+
     pub fn reconnect(&mut self) {
-        let p = self.tabs[self.active].profile.clone();
-        if p.protocol == Protocol::Ssh && p.auth != Auth::Agent {
-            let idx = self.config.connections.iter().position(|v| *v == p);
-            self.form(p, idx);
-            self.form.reconnect = Some(self.active);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if !matches!(tab.status, Status::Closed(_)) {
+            return;
+        }
+        // A profile may have been deleted or "remember password" disabled
+        // while this tab was open. Do not repopulate a forgotten keyring entry.
+        if tab.profile.remember
+            && !self.config.connections.iter().any(|p| {
+                p.remember && p.protocol == Protocol::Ssh && p.account() == tab.profile.account()
+            })
+        {
+            tab.profile.remember = false;
+        }
+        let known = self
+            .config
+            .fingerprints
+            .get(&tab.profile.endpoint())
+            .cloned();
+        tab.current.reconnect(known, self.wake.clone());
+        self.bars.cancel();
+        self.grid = R::default();
+        self.selecting = false;
+        self.editor.focus(if tab.retry_input.is_some() {
+            "retry_secret"
         } else {
-            self.open(p, Secret::default(), Some(self.active));
+            ""
+        });
+    }
+
+    fn clear_credentials(&mut self, endpoint: Option<&str>) {
+        for tab in &mut self.tabs {
+            for term in tab.others.iter_mut().chain([&mut tab.current]) {
+                if endpoint.is_none_or(|e| e == term.profile.endpoint()) {
+                    term.clear_credentials();
+                }
+            }
         }
     }
+
     pub fn close(&mut self, i: usize) {
         self.tabs.remove(i);
         self.reveal_tab = true;
@@ -352,15 +365,6 @@ impl App {
         }
         if self.page == Page::Session && self.tabs.is_empty() {
             self.page(Page::Home);
-        }
-        if self.page == Page::Form
-            && let Some(idx) = self.form.reconnect
-        {
-            if i == idx {
-                self.form.reconnect = None;
-            } else if i < idx {
-                self.form.reconnect = Some(idx - 1);
-            }
         }
         self.editor.focus("");
     }
@@ -396,6 +400,8 @@ impl App {
                 if p.remember {
                     forget(p)?;
                 }
+                let endpoint = p.endpoint();
+                self.clear_credentials(Some(&endpoint));
                 self.config.connections.remove(i);
                 self.page(Page::Home);
             }
@@ -405,6 +411,7 @@ impl App {
                 _ => {}
             },
             Confirm::Forget => {
+                self.clear_credentials(None);
                 for p in &mut self.config.connections {
                     if p.remember {
                         forget(p)?;
@@ -413,9 +420,9 @@ impl App {
                 }
             }
             Confirm::ForgetKey(i) => {
-                self.config
-                    .fingerprints
-                    .remove(&self.config.connections[i].endpoint());
+                let endpoint = self.config.connections[i].endpoint();
+                self.clear_credentials(Some(&endpoint));
+                self.config.fingerprints.remove(&endpoint);
             }
             Confirm::Import => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -439,6 +446,7 @@ impl App {
                     next.reconnect_remote = false;
                     next.wallpaper = self.config.wallpaper.clone();
                     self.keywords = crate::rich::Keywords::new(&next.log_keywords);
+                    self.clear_credentials(None);
                     self.config = next;
                     self.keyword_style = 0;
                     self.page(Page::Home);
@@ -617,6 +625,21 @@ impl App {
         }
         if self.switcher.open {
             self.switch_key(key);
+            return Ok(());
+        }
+        if self.page == Page::Session && self.editor.focus == "retry_secret" {
+            match key {
+                "\x1b" => {
+                    self.tabs[self.active].retry_input = None;
+                    self.editor.focus("");
+                }
+                "\r" => self.reconnect(),
+                _ => {
+                    if let Some(secret) = &mut self.tabs[self.active].retry_input {
+                        self.editor.edit(secret, key);
+                    }
+                }
+            }
             return Ok(());
         }
         if self.page == Page::Session && self.tabs[self.active].log.expanded {

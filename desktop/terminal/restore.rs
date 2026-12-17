@@ -55,8 +55,15 @@ impl Journal {
 
 impl Terminal {
     pub(crate) fn capture(&self) -> String {
+        if !self.allow_snapshot {
+            return String::new();
+        }
+        self.rendered_screen()
+    }
+
+    pub(super) fn rendered_screen(&self) -> String {
         let screen = self.parser.screen();
-        if !self.allow_snapshot || screen.alternate_screen() {
+        if screen.alternate_screen() {
             return String::new();
         }
         let mut data = String::new();

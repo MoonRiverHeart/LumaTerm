@@ -31,7 +31,9 @@ pub enum Input {
 }
 pub enum Event {
     Verify(String),
-    Ready,
+    // Only successful SSH logins can supply an in-memory retry credential.
+    Ready(Option<(String, Secret)>),
+    NeedSecret(String),
     Output(Vec<u8>),
     Notice(String),
     File(crate::files::Reply),
@@ -173,7 +175,7 @@ fn local(size: Size, rx: &Receiver<Input>, sink: &Sink) -> Result<()> {
     drop(pair.slave);
     let out = sink.clone();
     let result = (|| -> Result<()> {
-        sink.send(Event::Ready)?;
+        sink.send(Event::Ready(None))?;
         let reader = thread::spawn(move || {
             let mut buf = [0; 8192];
             loop {
@@ -235,7 +237,7 @@ fn telnet(p: &Profile, mut size: Size, rx: &Receiver<Input>, sink: &Sink) -> Res
     let mut state = Telnet::default();
     let mut buf = [0; 8192];
     let mut banner = Some(vec![]);
-    sink.send(Event::Ready)?;
+    sink.send(Event::Ready(None))?;
     loop {
         for _ in 0..64 {
             match rx.try_recv() {
@@ -344,21 +346,27 @@ fn ssh(
     }
     let saved = p.remember && secret.is_empty();
     if saved {
-        secret = Secret::new(
-            p.keyring()?
-                .get_password()
-                .context("无法读取系统密码，请编辑连接并重新输入")?,
-        );
+        match p.keyring().and_then(|entry| entry.get_password()) {
+            Ok(password) => secret = Secret::new(password),
+            Err(_) => return sink.send(Event::NeedSecret("无法读取系统密码".into())),
+        }
     }
     if sink.closed() {
         return Ok(());
     }
     // Transient failures on startup must not erase a saved credential.
-    authenticate(&s, &p, &secret)?;
+    if let Err(err) = authenticate(&s, &p, &secret) {
+        if p.auth == Auth::Agent {
+            return Err(err);
+        }
+        return sink.send(Event::NeedSecret(format!("{err:#}")));
+    }
+    let mut keep_in_memory = !p.remember;
     if p.remember
         && !saved
         && let Err(e) = p.keyring().and_then(|entry| entry.set_password(&secret))
     {
+        keep_in_memory = true;
         sink.send(Event::Notice(format!("连接成功，系统未保存密码 · {e}")))?;
     }
     let mut ch = s.channel_session()?;
@@ -379,7 +387,9 @@ fn ssh(
     ch.shell()?;
     s.set_blocking(false);
     let mut files = None;
-    sink.send(Event::Ready)?;
+    let retry = (keep_in_memory && !secret.is_empty() && p.auth != Auth::Agent)
+        .then(|| (fp.clone(), secret.clone()));
+    sink.send(Event::Ready(retry))?;
     let mut buf = [0; 16384];
     let mut write = None;
     let mut resize = None;
@@ -456,7 +466,7 @@ mod tests {
     }
     fn ready(link: &Link) {
         match next(link) {
-            Event::Ready => {}
+            Event::Ready(_) => {}
             Event::Closed(msg) => panic!("{msg}"),
             _ => panic!("not ready"),
         }

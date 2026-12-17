@@ -652,7 +652,7 @@ impl App {
                     if p.remember {
                         "留空使用已保存的密码"
                     } else if auth == 0 {
-                        "仅用于本次认证"
+                        "仅在本终端内存中保留"
                     } else {
                         "可选"
                     },

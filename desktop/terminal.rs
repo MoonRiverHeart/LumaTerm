@@ -431,6 +431,9 @@ pub struct Terminal {
     pub since: Instant,
     pub running: Option<(String, Instant)>,
     link: Option<Link>,
+    pub reconnecting: bool,
+    pub retry_input: Option<Secret>,
+    retry: Option<(String, Secret)>,
     decoder: Option<Decoder>,
     direct: prompt::Direct,
     // Absolute row numbers include the rows which already left scrollback.
@@ -629,6 +632,9 @@ impl Terminal {
             since: Instant::now(),
             running: None,
             link: None,
+            reconnecting: false,
+            retry_input: None,
+            retry: None,
             decoder,
             direct: prompt::Direct::default(),
             line_start: 0,
@@ -813,9 +819,20 @@ impl Terminal {
                 break;
             };
             match link.rx.try_recv() {
-                Ok(Event::Ready) => {
+                Ok(Event::Ready(retry)) => {
+                    self.retry = retry;
                     self.status = Status::Live;
                     self.since = Instant::now();
+                    if std::mem::take(&mut self.reconnecting) {
+                        self.begin_reconnected_shell(log);
+                    }
+                }
+                Ok(Event::NeedSecret(msg)) => {
+                    self.reconnecting = false;
+                    self.retry = None;
+                    self.retry_input = Some(Secret::default());
+                    self.status = Status::Closed(msg);
+                    self.link = None;
                 }
                 Ok(Event::Verify(fp)) => self.status = Status::Verify(fp),
                 Ok(Event::Output(data)) => {
@@ -853,6 +870,7 @@ impl Terminal {
                     log.enter(self.lane);
                     self.direct.finish(log);
                     self.flush_blanks(log, usize::MAX);
+                    self.reconnecting = false;
                     self.status = Status::Closed(msg);
                     self.link = None;
                 }
@@ -861,6 +879,7 @@ impl Terminal {
                     log.enter(self.lane);
                     self.direct.finish(log);
                     self.flush_blanks(log, usize::MAX);
+                    self.reconnecting = false;
                     self.status = Status::Closed("连接进程已退出".into());
                     self.link = None;
                 }
@@ -1039,4 +1058,5 @@ mod tests {
     }
 }
 
+mod reconnect;
 mod restore;

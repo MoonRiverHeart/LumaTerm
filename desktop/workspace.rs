@@ -24,6 +24,7 @@ impl App {
         let status = match &tab.status {
             Status::Live => "已连接",
             Status::Closed(_) => "已断开",
+            Status::Connecting if tab.reconnecting => "重连中…",
             Status::Connecting => "连接中",
             Status::Verify(_) => "待确认",
         };
@@ -146,7 +147,9 @@ impl App {
                 R::new(area.right() - 245., area.bottom() - 66., 83., 38.),
                 "取消",
             ) {
-                if self.tabs[i].others.is_empty() {
+                if self.tabs[i].reconnecting {
+                    self.tabs[i].cancel_reconnect();
+                } else if self.tabs[i].others.is_empty() {
                     self.close(i);
                 } else {
                     self.tabs[i].close_lane();
@@ -168,12 +171,45 @@ impl App {
             }
             return;
         }
-        if matches!(tab.status, Status::Connecting) {
+        if matches!(tab.status, Status::Connecting) && !tab.reconnecting {
             ui.paint
                 .text(body, "正在建立连接…", Text::new(16., t.muted).center());
             return;
         }
-        if let Status::Closed(msg) = &tab.status {
+        if let Some(input) = &tab.current.retry_input {
+            let (hint, message) = if profile.auth == crate::config::Auth::Key {
+                ("私钥口令", "请检查私钥或输入口令，按 Enter 重连")
+            } else {
+                ("SSH 密码", "请输入 SSH 密码，按 Enter 重连")
+            };
+            let width = (body.w * 0.43).min(310.);
+            text(
+                ui,
+                R::new(body.x, body.y, body.w - width - 94., 38.),
+                message,
+                13.,
+                ink(t, GOLD),
+            );
+            self.editor.field(
+                ui,
+                "retry_secret",
+                R::new(body.right() - width, body.y, width, 38.),
+                input,
+                hint,
+            );
+            if ghost(
+                ui,
+                R::new(body.right() - width - 86., body.y + 3., 80., 32.),
+                "复制详情",
+            ) && let Status::Closed(msg) = &tab.status
+            {
+                let msg = msg.clone();
+                self.copy(msg);
+                return;
+            }
+            body.y += 46.;
+            body.h -= 46.;
+        } else if let Status::Closed(msg) = &tab.status {
             let note = R::new(body.x, body.y, body.w, 38.);
             fill(ui, note, 7., mix(t.background, GOLD, 0.09));
             text(
