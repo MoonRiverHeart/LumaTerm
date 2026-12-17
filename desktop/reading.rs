@@ -103,6 +103,26 @@ impl Search {
     }
 }
 impl Journal {
+    pub fn all_folded(&self) -> bool {
+        !self.headings.is_empty() && self.folded.len() == self.headings.len()
+    }
+    pub fn toggle_groups(&mut self) {
+        if self.all_folded() {
+            self.folded.clear();
+        } else {
+            self.folded = self.headings.iter().copied().collect();
+        }
+        self.read.snapshot = None;
+        self.read.hit = None;
+        self.read.issue = None;
+        self.read.context = 0;
+        if let Some(id) = self.read.top
+            && let Ok(i) = self.rows.binary_search_by_key(&id, |r| r.id)
+        {
+            self.read.top = Some(self.rows[i].unit);
+            self.read.offset = crate::wrapping::LABEL_OFFSET;
+        }
+    }
     pub fn follow(&mut self) {
         self.read.top = None;
         self.read.offset = 0;
@@ -204,7 +224,7 @@ impl Journal {
                 self.rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| r.heading || !self.folded.contains(&r.unit))
+                    .filter(|(_, r)| r.starts_group() || !self.folded.contains(&r.unit))
                     .map(|(i, _)| i)
                     .collect()
             };
@@ -232,7 +252,7 @@ impl Journal {
                 self.rows.len() - 1 - (last - id) as usize
             }
         });
-        let rows = if only {
+        let rows = if only && self.folded.is_empty() {
             positions.collect()
         } else {
             let units: HashSet<_> = positions.map(|i| self.rows[i].unit).collect();
@@ -240,8 +260,16 @@ impl Journal {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| {
-                    units.contains(&r.unit)
-                        && (r.heading || self.filter == 0 || self.filter & (1 << r.level) != 0)
+                    if !units.contains(&r.unit) {
+                        return false;
+                    }
+                    if self.folded.contains(&r.unit) {
+                        return r.starts_group();
+                    }
+                    if only {
+                        return hits.binary_search(&r.id).is_ok();
+                    }
+                    r.heading || self.filter == 0 || self.filter & (1 << r.level) != 0
                 })
                 .map(|(i, _)| i)
                 .collect()
@@ -272,8 +300,8 @@ impl Journal {
             .and_then(|id| res.hits.binary_search(&id).ok())
             .map_or(if step > 0 { -1 } else { 0 }, |i| i as i64);
         let hit = res.hits[(origin + step as i64).rem_euclid(n) as usize];
-        let pos = res.rows.partition_point(|&i| self.rows[i].id < hit);
-        if let Some(&idx) = res.rows.get(pos) {
+        if let Ok(idx) = self.rows.binary_search_by_key(&hit, |r| r.id) {
+            self.folded.remove(&self.rows[idx].unit);
             self.selected = Some(self.rows[idx].unit);
             self.peek = None;
             self.reveal = true;
@@ -299,7 +327,11 @@ impl Journal {
         let top = self.read.top.map_or(max, |id| {
             let pos = visible.partition_point(|part| {
                 let current = self.rows[part.index].id;
-                current < id || (current == id && part.start <= self.read.offset)
+                current < id
+                    || (current == id
+                        && (part.is_label()
+                            || (part.start <= self.read.offset
+                                && self.read.offset != crate::wrapping::LABEL_OFFSET)))
             });
             let matched = pos > 0 && self.rows[visible[pos - 1].index].id == id;
             (pos - usize::from(matched))
@@ -465,5 +497,72 @@ mod tests {
         assert_eq!(log.visible_while_paused(&b.rows), [0]);
         log.toggle_follow();
         assert_eq!(log.visible_while_paused(&b.rows), [0, 1]);
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use crate::terminal::DEFAULT_OUTPUT;
+    #[test]
+    fn implicit_groups_are_per_lane_and_never_change_text() {
+        let mut log = Journal::default();
+        log.enter(1);
+        log.record("one".into());
+        log.enter(2);
+        log.record("two".into());
+        log.enter(1);
+        log.record("more".into());
+        assert_eq!(log.headings, [1, 2]);
+        assert_eq!(log.title(), DEFAULT_OUTPUT);
+        assert_eq!(log.group_text(99).unwrap(), "one\nmore");
+        assert_eq!(log.rows.len(), 3);
+        log.command("echo ok");
+        log.record("ok".into());
+        log.toggle_groups();
+        let collapsed = log.results(false).unwrap();
+        assert_eq!(collapsed.rows, [0, 1, 3]);
+        let mut layout = Layout::default();
+        layout.live(
+            32,
+            &collapsed.rows,
+            &log.rows,
+            &mut log.read.breaks,
+            &log.folded,
+        );
+        assert_eq!(layout.parts.len(), 3);
+        assert!(layout.parts[0].is_label() && layout.parts[1].is_label());
+        log.jump = Some(1);
+        assert!(log.locate(&collapsed.rows));
+        assert_eq!(log.results(false).unwrap().rows, [0, 1, 2, 3]);
+        log.toggle_groups();
+        log.toggle_groups();
+        assert!(log.folded.is_empty());
+        let all = log.results(false).unwrap();
+        let mut expanded = Layout::default();
+        expanded.live(32, &all.rows, &log.rows, &mut log.read.breaks, &log.folded);
+        assert_eq!(expanded.parts.len(), 7);
+        assert_eq!(log.first_piece(&expanded.parts, 2, 0), 0);
+        assert_eq!(log.first_piece(&expanded.parts, 2, 1), 1);
+        assert_eq!(log.first_piece(&expanded.parts, 2, 0), 1);
+    }
+    #[test]
+    fn finding_a_filtered_hit_opens_only_its_group() {
+        let mut log = Journal::default();
+        log.command("first");
+        log.record("WARN catch".into());
+        log.command("second");
+        log.record("WARN catch".into());
+        log.filter = 2;
+        log.query = "catch".into();
+        log.toggle_groups();
+        let hits = log.results(true).unwrap();
+        assert_eq!(hits.rows, [0, 2]);
+        assert_eq!(hits.hits, [2, 4]);
+        log.find_next(false);
+        log.seek_hit(&hits, 2);
+        assert_eq!(log.read.hit, Some(2));
+        assert_eq!(log.results(true).unwrap().rows, [1, 2]);
+        assert!(log.folded.contains(&3));
     }
 }

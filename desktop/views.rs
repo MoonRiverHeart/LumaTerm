@@ -10,8 +10,16 @@ use std::time::Duration;
 impl App {
     pub fn view(&mut self, ui: &mut Ui) {
         crate::motion::begin(self.config.animations);
-        ui.theme = palette(self.config.palette);
+        let base = palette(self.config.palette);
+        // Reset and cancel stay readable even for low-contrast custom pairs.
+        ui.theme = if self.picker.is_some() {
+            base
+        } else {
+            self.config.colors().interface(base)
+        };
+        self.bars.begin(self.editor.mouse);
         self.contents(ui);
+        self.bars.paint(ui);
 
         // Paint inside the client area, after all overlays, without changing
         // the resize handles or the number of columns in the terminal.
@@ -220,13 +228,12 @@ impl App {
         if icon_btn(ui, R::new(r.w - 46., r.y + 159., 30., 30.), "plus") {
             self.form(Profile::default(), None);
         }
-        scroll(
+        self.bars.list(
             ui,
-            list,
+            R::new(list.x, list.y, list.w + 5., list.h),
             &mut self.tab_scroll,
             self.tabs.len(),
             count,
-            self.editor.mouse,
         );
         for i in (self.tab_scroll..self.tabs.len()).take(count) {
             let tab = &self.tabs[i];
@@ -234,7 +241,7 @@ impl App {
             let a = R::new(
                 list.x,
                 list.y + 51. * (i - self.tab_scroll) as f32,
-                list.w,
+                list.w - if self.tabs.len() > count { 3. } else { 0. },
                 48.,
             );
             if compact {
@@ -464,14 +471,8 @@ impl App {
             return;
         }
         let cap = ((list.h - 12.) / 64.) as usize;
-        scroll(
-            ui,
-            list,
-            &mut self.scroll,
-            indices.len(),
-            cap,
-            self.editor.mouse,
-        );
+        self.bars
+            .list(ui, list, &mut self.scroll, indices.len(), cap);
         for (row, &i) in indices.iter().skip(self.scroll).take(cap).enumerate() {
             let a = R::new(
                 list.x + 8.,
@@ -571,12 +572,7 @@ impl App {
             } else {
                 Protocol::Telnet
             };
-            self.form.port = if protocol == 0 {
-                self.config.default_port
-            } else {
-                23
-            }
-            .to_string();
+            self.form.port = p.protocol.port().to_string();
             self.form.secret = Default::default();
             p.remember = false;
             self.editor.focus("host");

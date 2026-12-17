@@ -184,9 +184,13 @@ impl Resumed {
         if self.rows.len() == 5000 {
             let unit = self.rows[1].unit;
             if unit > min_seq && unit < self.rows[0].id {
+                // Check the partial command_seq index first. Only the
+                // display-only group needs a fallback to an output row.
                 let mut command = db.prepare(&format!(
                     "SELECT {FIELDS} FROM output
-                    WHERE session=? AND seq=? AND heading=1 LIMIT 1"
+                    WHERE session=?1 AND seq=?2 AND heading=1
+                    UNION ALL SELECT {FIELDS} FROM output
+                    WHERE session=?1 AND seq=?2 AND heading=0 AND unit=seq LIMIT 1"
                 ))?;
                 let mut found = command.query(params![id, unit as i64])?;
                 if let Some(row) = found.next()? {
@@ -214,7 +218,9 @@ impl Resumed {
             .last()
             .filter(|r| r.timestamp.as_ref() == time)
             .map_or_else(|| Arc::from(time), |r| r.timestamp.clone());
-        if heading && let Some(flag @ (1 | 2)) = row.get::<_, Option<u32>>(8)? {
+        if (heading || unit == id || unit == 0)
+            && let Some(flag @ (1 | 2)) = row.get::<_, Option<u32>>(8)?
+        {
             self.markers.insert(
                 id,
                 (

@@ -28,11 +28,20 @@ impl Journal {
                 .zip(history.rows.get(1))
                 .is_some_and(|(a, b)| a.id + 1 < b.id);
         let current = self.lane;
-        for row in history.rows {
+        let mut defaults = std::collections::HashMap::new();
+        for mut row in history.rows {
             self.enter(row.lane);
+            if row.unit == 0 {
+                // Before 2.1.2 unassigned output had no group identifier.
+                row.unit = *defaults.entry(row.lane).or_insert(row.id);
+            } else {
+                defaults.remove(&row.lane);
+            }
             self.unit = row.unit;
-            if row.heading {
+            if row.starts_group() {
                 self.headings.push_back(row.id);
+            }
+            if row.heading {
                 self.syntax.entry(row.lane).or_default().command(&row.text);
             } else {
                 self.counts[row.level] += 1;

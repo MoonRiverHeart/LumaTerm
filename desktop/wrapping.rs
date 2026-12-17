@@ -8,6 +8,9 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+// A real byte offset is always smaller than this dedicated anchor.
+pub const LABEL_OFFSET: usize = usize::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Piece {
     pub index: usize,
@@ -16,6 +19,16 @@ pub struct Piece {
 }
 
 impl Piece {
+    pub fn label(index: usize) -> Self {
+        Self {
+            index,
+            start: LABEL_OFFSET,
+            end: LABEL_OFFSET,
+        }
+    }
+    pub fn is_label(self) -> bool {
+        self.start == LABEL_OFFSET
+    }
     pub fn range(self) -> Range<usize> {
         self.start..self.end
     }
@@ -82,6 +95,7 @@ impl Layout {
         visible: &[usize],
         rows: &VecDeque<crate::terminal::Line>,
         cache: &mut Breaks,
+        folded: &std::collections::HashSet<u64>,
     ) {
         let columns = columns.max(1);
         if self.columns == columns {
@@ -96,6 +110,12 @@ impl Layout {
         self.parts.reserve(visible.len());
         for &index in visible {
             let row = &rows[index];
+            if row.starts_group() && !row.heading {
+                self.parts.push(Piece::label(index));
+                if folded.contains(&row.unit) {
+                    continue;
+                }
+            }
             if row.text.len() > columns && !row.text.is_ascii() {
                 let parts = cache
                     .ranges

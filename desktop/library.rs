@@ -70,14 +70,8 @@ impl App {
             let list = R::new(r.x, r.y + 105., r.w, r.h - 105.);
             let lines = wrap(&e.content, (r.w / 9.) as usize);
             let n = (list.h / 24.) as usize;
-            scroll(
-                ui,
-                list,
-                &mut self.detail_scroll,
-                lines.len(),
-                n,
-                self.editor.mouse,
-            );
+            self.bars
+                .list(ui, list, &mut self.detail_scroll, lines.len(), n);
             for (i, line) in lines.iter().skip(self.detail_scroll).take(n).enumerate() {
                 text(
                     ui,
@@ -146,14 +140,7 @@ impl App {
             return;
         }
         let cap = (list.h / 68.) as usize;
-        scroll(
-            ui,
-            list,
-            &mut self.scroll,
-            ids.len(),
-            cap,
-            self.editor.mouse,
-        );
+        self.bars.list(ui, list, &mut self.scroll, ids.len(), cap);
         for (row, &i) in ids.iter().skip(self.scroll).take(cap).enumerate() {
             let e = &mut entries[i];
             let a = R::new(list.x, list.y + row as f32 * 68., list.w - 8., 66.);
@@ -259,6 +246,9 @@ impl App {
         }
     }
     pub fn settings(&mut self, ui: &mut Ui, r: R) {
+        if self.picker.is_some() {
+            return self.color_settings(ui, r);
+        }
         title(ui, R::new(r.x, r.y, r.w, 36.), "偏好设置");
         let left = r.x;
         let right = r.right();
@@ -279,14 +269,37 @@ impl App {
             cfg.light = light == 3;
             self.dirty = true;
         }
-        sub(ui, R::new(right - w, y, w, 25.), "SSH 默认端口");
-        self.editor.field(
-            ui,
-            "default_port",
-            R::new(right - w, y + 30., w, 38.),
-            &self.key_port,
-            "22",
-        );
+        let colors = cfg.colors();
+        sub(ui, R::new(right - w, y, w, 25.), "配色盘");
+        let chip = R::new(right - w, y + 30., w, 38.);
+        let t = ui.theme;
+        if ui.clickable(chip, |p, hover, _| {
+            p.rounded(chip, 8., if hover { t.accent } else { t.border });
+            p.rounded(chip.inset(1.), 7., t.background);
+            for (i, c) in [
+                t.accent,
+                colors.keyword(1, t),
+                colors.level(1, t),
+                colors.level(2, t),
+                t.text,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                p.circle(chip.x + 21. + i as f32 * 25., chip.cy(), 8., c);
+            }
+            p.text(
+                R::new(chip.x + 140., chip.y, chip.w - 173., chip.h),
+                "自定义配色",
+                luma_ui::Text::new(14., t.text).right(),
+            );
+            icon(p, "arrow", chip.right() - 16., chip.cy(), t.muted);
+        }) {
+            self.picker = Some(crate::colors::Picker::new(cfg));
+            self.editor.focus("");
+            ui.request_redraw();
+            return;
+        }
         for (x, label, value, range) in [
             (left, "终端字号", &mut cfg.font_size, 11.0..=24.0),
             (right - w, "额外行距", &mut cfg.spacing, 2.0..=14.0),
@@ -316,7 +329,7 @@ impl App {
             self.dirty = true;
         }
         rule(ui, R::new(left, y + 209., r.w, 1.));
-        let t = log_theme(ui.theme);
+        let t = colors.logs(ui.theme);
         sub(ui, R::new(left, y + 222., w, 25.), "日志关键词");
         let style = self.keyword_style;
         let hint = format!("{}词 · 用逗号分隔", crate::rich::KEYWORD_STYLES[style]);
@@ -331,7 +344,7 @@ impl App {
         let step = (w + 4.) / 4.;
         for (i, label) in crate::rich::KEYWORD_STYLES.iter().enumerate() {
             let cell = R::new(right - w + i as f32 * step, y + 252., step - 4., 37.);
-            let color = ink(t, [BLUE, 0x9bb8ac, GOLD, RED][i]);
+            let color = colors.keyword(i, t);
             let active = style == i;
             if ui.clickable(cell, |p, hover, _| {
                 p.rounded(
@@ -389,7 +402,7 @@ impl App {
         }
         sample.push_str("连接成功   24 ms   Retry   timeout   https://example.org");
         let area = R::new(left + 65., preview.y, preview.w - 76., preview.h);
-        let mut highlights = crate::rich::Highlights::new(&self.keywords);
+        let mut highlights = crate::rich::Highlights::new(&self.keywords).colors(colors);
         crate::rich::Render {
             mono: &mut self.mono,
             theme: t,

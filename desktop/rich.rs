@@ -312,7 +312,8 @@ pub fn format_detail(raw: &str, kind: Kind) -> String {
 
 impl crate::app::App {
     pub fn inspect_line(&mut self, ui: &mut luma_ui::Ui, b: R) {
-        let t = log_theme(ui.theme);
+        let colors = self.config.colors();
+        let t = colors.logs(ui.theme);
         let (value, kind, first, spans) = self.chrome.inspect.as_mut().unwrap();
         let width = (b.w - 140.).min(800.);
         let formatted = if spans.is_empty() && *kind == Kind::Json {
@@ -346,8 +347,8 @@ impl crate::app::App {
         }
         let body = R::new(r.x + 23., r.y + 65., r.w - 46., r.h - 86.);
         let count = (body.h / 26.) as usize;
-        scroll(ui, body, first, lines.len(), count, self.editor.mouse);
-        let mut highlights = Highlights::new(&self.keywords);
+        self.bars.list(ui, body, first, lines.len(), count);
+        let mut highlights = Highlights::new(&self.keywords).colors(colors);
         for (i, range) in lines.iter().skip(*first).take(count).enumerate() {
             Render {
                 mono: &mut self.mono,

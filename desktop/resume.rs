@@ -171,7 +171,11 @@ impl SavedTab {
                 log.read.offset = h.offset;
                 log.read.paused = h.paused;
                 log.selected = h.selected;
-                log.folded = h.folded;
+                log.folded = h
+                    .folded
+                    .into_iter()
+                    .filter(|id| log.headings.binary_search(id).is_ok())
+                    .collect();
                 log.expanded = h.expanded && self.logs;
                 log.timeline_scroll = h.timeline_scroll;
                 log.full_scroll = h.full_scroll;
@@ -399,6 +403,34 @@ mod tests {
         tab.feed(b"\r\nnext\r\n");
         assert_eq!(tab.log.rows.back().unwrap().unit, 1);
         assert!(tab.log.rows.back().unwrap().id > 4);
+        Ok(())
+    }
+
+    #[test]
+    fn default_output_recovers_label_marker_and_fold_without_fabricating_a_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = app(&dir, Config::default());
+        let mut t = closed(Profile::local());
+        t.log.recording = a.archive.record_profile(&t.title, &t.profile);
+        t.feed(b"booting\r\nready\r\n");
+        t.log
+            .recording
+            .as_mut()
+            .unwrap()
+            .mark(1, 1, "startup".into());
+        t.log.toggle_groups();
+        a.tabs.push(t);
+        a.save_workspace()?;
+        drop(a);
+        let mut b = app(&dir, Config::default());
+        b.restore_workspace()?;
+        let log = &mut b.tabs[0].log;
+        assert_eq!(log.title(), crate::terminal::DEFAULT_OUTPUT);
+        assert_eq!(log.group_text(64)?, "booting\nready");
+        assert_eq!(log.markers[&1].1, "startup");
+        assert!(log.all_folded());
+        assert_eq!(log.results(false)?.rows, [0]);
+        assert!(log.rows.iter().all(|r| !r.heading));
         Ok(())
     }
 

@@ -384,7 +384,8 @@ mod tests {
         action(&mut t, Action::Submit);
         t.feed(b"\r\n12:00\r\n");
         assert_eq!(commands(&t), [r#"echo "考试 > $x""#, "date"]);
-        assert_eq!(t.log.headings.len(), 2);
+        assert_eq!(t.log.headings.len(), 3);
+        assert_eq!(t.log.rows[0].label(), crate::terminal::DEFAULT_OUTPUT);
         assert_eq!(t.log.group_text(1024).unwrap(), "12:00");
     }
 

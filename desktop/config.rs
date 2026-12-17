@@ -159,6 +159,7 @@ pub struct Config {
     pub long_scrollback: bool,
     pub light: bool,
     pub palette: usize,
+    pub theme_colors: [crate::colors::Colors; 4],
     pub sidebar: usize,
     pub guided: bool,
     pub wallpaper: Option<PathBuf>,
@@ -171,7 +172,6 @@ pub struct Config {
     pub log_keywords: [String; 4],
     pub filter_only_matching: bool,
     pub fingerprints: BTreeMap<String, String>,
-    pub default_port: u16,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -185,6 +185,7 @@ impl Default for Config {
             long_scrollback: false,
             light: false,
             palette: 0,
+            theme_colors: Default::default(),
             sidebar: 0,
             guided: false,
             wallpaper: None,
@@ -197,7 +198,6 @@ impl Default for Config {
             log_keywords: Default::default(),
             filter_only_matching: false,
             fingerprints: BTreeMap::new(),
-            default_port: 22,
         }
     }
 }
@@ -207,9 +207,6 @@ impl Config {
         self.sidebar = self.sidebar.min(2);
         self.font_size = self.font_size.clamp(11, 24);
         self.spacing = self.spacing.clamp(2, 14);
-        if self.default_port == 0 {
-            self.default_port = 22;
-        }
         self.history.truncate(2000);
         self.staging.truncate(100);
         for group in &mut self.log_keywords {

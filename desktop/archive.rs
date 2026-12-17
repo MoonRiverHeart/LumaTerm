@@ -465,7 +465,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                 summary: None,
                 spans,
                 heading,
-                tag: if lane > 1 {
+                tag: if lane > 1 || heading {
                     format!("T{lane} {label}")
                 } else {
                     label.to_string()
@@ -602,7 +602,11 @@ impl Archive {
                     Action::Write(id, batch) => store(&mut db, id, batch),
                     Action::Mark(id, seq, flag, note) => {
                         db.execute(
-                            "UPDATE output SET flag=?,note=? WHERE session=? AND seq=? AND heading=1",
+                            "UPDATE output SET flag=?1,note=?2 WHERE id=(
+                                SELECT id FROM output WHERE session=?3 AND seq=?4 AND heading=1
+                                UNION ALL SELECT id FROM output
+                                WHERE session=?3 AND seq=?4 AND heading=0 AND (unit=seq OR unit=0) LIMIT 1
+                            )",
                             params![flag as i64, note, id, seq as i64],
                         ).map(|_| ()).map_err(Into::into)
                     }

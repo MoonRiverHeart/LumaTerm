@@ -3,6 +3,7 @@
 mod app;
 mod archive;
 mod chrome;
+mod colors;
 mod config;
 mod files;
 mod filters;
@@ -16,6 +17,7 @@ mod reading;
 mod recordings;
 mod resume;
 mod rich;
+mod scrollbar;
 mod session;
 mod switcher;
 mod symbols;
@@ -378,7 +380,10 @@ impl Desktop {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = position.to_logical::<f32>(win.scale_factor());
                 self.app.editor.mouse = [pos.x, pos.y];
-                if !self.ui.event(Event::Move(pos.x, pos.y)) && !self.app.selecting {
+                if !self.app.bars.motion(pos.y)
+                    && !self.ui.event(Event::Move(pos.x, pos.y))
+                    && !self.app.selecting
+                {
                     return Ok(());
                 }
                 if self.app.selecting {
@@ -430,6 +435,11 @@ impl Desktop {
                             return Ok(());
                         }
                     }
+                    if self.app.bars.press([x, y]) {
+                        self.ui.event(Event::Leave);
+                        win.request_redraw();
+                        return Ok(());
+                    }
                     if !self.app.overlay()
                         && !self.app.chrome.welcome
                         && self.app.chrome.splash.is_none()
@@ -441,7 +451,12 @@ impl Desktop {
                     self.ui.event(Event::Down);
                 } else {
                     self.app.selecting = false;
-                    self.ui.event(Event::Up);
+                    if self.app.bars.release() {
+                        let [x, y] = self.app.editor.mouse;
+                        self.ui.event(Event::Move(x, y));
+                    } else {
+                        self.ui.event(Event::Up);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -475,9 +490,13 @@ impl Desktop {
                 self.app.editor.mouse = [-1., -1.];
                 self.mods = ModifiersState::empty();
                 self.app.selecting = false;
+                self.app.bars.cancel();
                 self.ui.event(Event::Blur);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.app.bars.dragging() {
+                    return Ok(());
+                }
                 let v = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => {

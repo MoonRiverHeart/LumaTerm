@@ -4,6 +4,7 @@ use super::{
     keyword,
     keywords::{Hint, hints},
 };
+use crate::colors::{Colors, Role};
 use crate::{
     mono::{Face, Mono},
     terminal::Span,
@@ -53,23 +54,23 @@ impl Style {
             ..Self::normal(fg)
         }
     }
-    fn custom(group: usize, t: Theme) -> Self {
+    fn custom(group: usize, t: Theme, colors: &Colors) -> Self {
+        let color = colors.keyword(group, t);
         match group {
-            1 => Self::italic(ink(t, 0x9bb8ac)),
-            2 => Self::bold(ink(t, GOLD)),
-            3 => Self::underlined(ink(t, RED)),
-            _ => Self::bold(t.accent),
+            1 => Self::italic(color),
+            3 => Self::underlined(color),
+            _ => Self::bold(color),
         }
     }
-    fn hint(hint: Hint, t: Theme) -> Self {
+    fn hint(hint: Hint, t: Theme, colors: &Colors) -> Self {
         match hint {
-            Hint::Failure => Self::bold(ink(t, RED)),
-            Hint::Success => Self::bold(ink(t, 0x9bb8ac)),
-            Hint::Warning => Self::bold(ink(t, GOLD)),
+            Hint::Failure => Self::bold(colors.level(2, t)),
+            Hint::Success => Self::bold(colors.get(Role::Success, ink(t, 0x9bb8ac))),
+            Hint::Warning => Self::bold(colors.level(1, t)),
             Hint::Tip => Self::italic(t.accent),
-            Hint::Link => Self::underlined(t.accent),
+            Hint::Link => Self::underlined(colors.get(Role::Link, t.accent)),
             Hint::Location => Self::normal(mix(t.accent, t.text, 0.22)),
-            Hint::Measure => Self::normal(ink(t, GOLD)),
+            Hint::Measure => Self::normal(colors.get(Role::Number, ink(t, GOLD))),
         }
     }
     fn terminal(span: &Span, t: Theme) -> Self {
@@ -103,6 +104,7 @@ struct Run {
 /// Keep only the most recent row so consecutive wraps reuse its tokenization.
 #[derive(Default)]
 pub struct Highlights<'k> {
+    colors: Colors,
     keywords: Option<&'k Keywords>,
     custom: Vec<Run>,
     key: Option<(usize, usize, Kind)>,
@@ -118,6 +120,10 @@ impl<'k> Highlights<'k> {
         }
     }
 
+    pub fn colors(mut self, colors: Colors) -> Self {
+        self.colors = colors;
+        self
+    }
     fn prepare(&mut self, line: &str, kind: Kind, theme: Theme, search: Option<&Regex>) {
         let key = (line.as_ptr().addr(), line.len(), kind);
         if self.key == Some(key) {
@@ -143,7 +149,7 @@ impl<'k> Highlights<'k> {
         }
         if let Some(keywords) = self.keywords {
             for (range, group) in keywords.find(line) {
-                let style = Style::custom(group, theme);
+                let style = Style::custom(group, theme, &self.colors);
                 if let Some(last) = self.custom.last_mut()
                     && last.range.end == range.start
                     && last.style == style
@@ -159,7 +165,7 @@ impl<'k> Highlights<'k> {
                 for (range, hint) in hints(line) {
                     self.syntax.push(Run {
                         range,
-                        style: Style::hint(hint, theme),
+                        style: Style::hint(hint, theme, &self.colors),
                     });
                 }
             }
@@ -173,7 +179,7 @@ impl<'k> Highlights<'k> {
             }
             Kind::Code | Kind::Log | Kind::Json | Kind::Stack => {
                 for token in TOKENS.find_iter(line) {
-                    let style = syntax(line, token, kind, theme);
+                    let style = syntax(line, token, kind, theme, &self.colors);
                     if style != Style::normal(theme.text) {
                         self.syntax.push(Run {
                             range: token.range(),
@@ -187,7 +193,7 @@ impl<'k> Highlights<'k> {
     }
 }
 
-fn syntax(line: &str, token: regex::Match<'_>, kind: Kind, t: Theme) -> Style {
+fn syntax(line: &str, token: regex::Match<'_>, kind: Kind, t: Theme, colors: &Colors) -> Style {
     let v = token.as_str();
     let after = line[token.end()..].trim_start();
     let mut bold = false;
@@ -205,7 +211,7 @@ fn syntax(line: &str, token: regex::Match<'_>, kind: Kind, t: Theme) -> Style {
         if kind == Kind::Log && token.start() < 23 && line.contains(':') {
             t.muted
         } else {
-            ink(t, GOLD)
+            colors.get(Role::Number, ink(t, GOLD))
         }
     } else if kind == Kind::Log
         && matches!(
@@ -215,13 +221,15 @@ fn syntax(line: &str, token: regex::Match<'_>, kind: Kind, t: Theme) -> Style {
     {
         bold = true;
         match v {
-            "ERROR" | "FATAL" => ink(t, RED),
-            "WARN" | "WARNING" => ink(t, GOLD),
-            _ => t.accent,
+            "ERROR" | "FATAL" => colors.level(2, t),
+            "WARN" | "WARNING" => colors.level(1, t),
+            "DEBUG" => colors.get(Role::Debug, t.accent),
+            "TRACE" => colors.get(Role::Trace, t.accent),
+            _ => colors.get(Role::Info, t.accent),
         }
     } else if keyword(v) || after.starts_with(['(', '=', '!']) {
         bold = keyword(v);
-        t.accent
+        colors.get(Role::Code, t.accent)
     } else if v.len() == 1 && "{}():,;[].<>".contains(v) {
         t.muted
     } else {
@@ -294,7 +302,7 @@ impl Render<'_, '_> {
             );
         }
         let base = match kind {
-            Kind::Heading => Style::bold(t.accent),
+            Kind::Heading => Style::bold(self.highlights.colors.get(Role::Command, t.accent)),
             Kind::Add | Kind::Remove => Style::normal(kind.color(t)),
             _ => Style::normal(t.text),
         };

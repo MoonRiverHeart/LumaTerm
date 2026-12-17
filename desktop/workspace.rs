@@ -254,14 +254,8 @@ impl App {
             })
             .collect();
         let n = (list.h / 52.) as usize;
-        scroll(
-            ui,
-            list,
-            &mut self.history_scroll,
-            items.len(),
-            n,
-            self.editor.mouse,
-        );
+        self.bars
+            .list(ui, list, &mut self.history_scroll, items.len(), n);
         for (i, e) in items.iter().skip(self.history_scroll).take(n).enumerate() {
             let a = R::new(list.x, list.y + 52. * i as f32, list.w, 49.);
             if ui.clickable(a, |p, h, _| {
@@ -415,7 +409,15 @@ impl App {
         self.copy(s);
     }
     fn screen(&mut self, ui: &mut Ui, r: R) {
-        let t = ui.theme;
+        use crate::colors::Role;
+        let colors = self.config.colors();
+        let mut t = ui.theme;
+        t.text = colors.get(Role::Terminal, t.text);
+        t.background = colors.get(Role::Background, t.background);
+        if t.background != ui.theme.background {
+            fill(ui, r, 7., t.background);
+        }
+        let selection_color = colors.get(Role::Selection, mix(t.background, t.accent, 0.36));
         let fs = self.config.font_size as f32;
         let (cw, ch) = self.cell();
         let tab = &mut self.tabs[self.active];
@@ -441,6 +443,19 @@ impl App {
                 );
             }
             tab.selection = None;
+        }
+        let screen = tab.parser.screen();
+        if !screen.alternate_screen() {
+            let history = screen.scrollback_len();
+            let current = history - screen.scrollback();
+            let track = R::new(r.x, r.y, r.w + 2., r.h);
+            let first = self
+                .bars
+                .position(track, current, history + rows as usize, rows as usize);
+            if first != current {
+                tab.parser.screen_mut().set_scrollback(history - first);
+                tab.selection = None;
+            }
         }
         let screen = tab.parser.screen();
         let (cy, cx) = screen.cursor_position();
@@ -469,7 +484,7 @@ impl App {
                     fg = mix(fg, bg, 0.38);
                 }
                 if selection.is_some_and(|(a, b)| a.min(b) <= (y, x) && (y, x) <= a.max(b)) {
-                    bg = mix(t.background, t.accent, 0.36);
+                    bg = selection_color;
                 }
                 if bg != t.background {
                     fill(ui, rect, 0., bg);
@@ -501,7 +516,7 @@ impl App {
             let y = area.y + ch * cy.min(rows - 1) as f32;
             let caret = R::new(x, y, 2., ch);
             self.editor.ime_pos = caret;
-            fill(ui, caret, 0., t.accent);
+            fill(ui, caret, 0., colors.get(Role::Cursor, t.accent));
             if !self.editor.ime.is_empty() {
                 let a = R::new(x + 2., y, area.right() - x - 2., ch);
                 fill(ui, a, 0., t.soft);
@@ -532,7 +547,8 @@ impl App {
         }
     }
     fn logs(&mut self, ui: &mut Ui, r: R) {
-        let t = log_theme(ui.theme);
+        let colors = self.config.colors();
+        let t = colors.logs(ui.theme);
         let log = &mut self.tabs[self.active].log;
         let (x, y, end) = (r.x, r.y, r.right());
         let filtered = log.filter != 0 || !log.query.is_empty();
@@ -543,7 +559,27 @@ impl App {
             0.
         };
         let actions = end - 239.;
-        let search_end = actions - search_controls - 8.;
+        let fold_width = if r.w - search_controls > 472. {
+            87.
+        } else {
+            58.
+        };
+        let search_end = actions - search_controls - fold_width - 8.;
+        let label = match (log.all_folded(), fold_width > 60.) {
+            (true, true) => "全部展开",
+            (true, false) => "展开",
+            (false, true) => "全部折叠",
+            (false, false) => "折叠",
+        };
+        if ghost(
+            ui,
+            R::new(actions - fold_width, y, fold_width - 5., 35.),
+            label,
+        ) {
+            log.toggle_groups();
+            self.editor.focus("");
+            ui.request_redraw();
+        }
         self.editor.field(
             ui,
             "filter",
@@ -765,7 +801,7 @@ impl App {
                 rail.y += 44.;
                 rail.h -= 44.;
             }
-            let (clicked, tip) = log.rail(ui, rail, self.editor.mouse, visible);
+            let (clicked, tip) = log.rail(ui, rail, &mut self.bars, visible);
             if log.expanded {
                 return;
             }
@@ -779,12 +815,30 @@ impl App {
             // Restore the command's full geometry before anchoring the viewport.
             results = log.results(only).expect("the same or a cleared filter");
         }
-        let pattern = &results.pattern;
-        let end = area.right();
         let fs = self.config.font_size as f32;
+        let h = fs + self.config.spacing as f32 + 5.;
+        let full_cap = ((area.h / h) as usize).max(1);
+        let previous = log.read.hit;
+        let folded = log.folded.len();
+        log.seek_hit(&results, full_cap);
+        if folded != log.folded.len() {
+            results = log
+                .results(only)
+                .expect("same valid search after expanding a hit");
+        }
+        if previous != log.read.hit {
+            ui.request_redraw();
+        }
+        let pattern = &results.pattern;
         let mut layout = results.layout.borrow_mut();
         let columns = ((area.w - 182.) / crate::rich::cell_width(fs)).floor() as usize;
-        layout.live(columns, &results.rows, &log.rows, &mut log.read.breaks);
+        layout.live(
+            columns,
+            &results.rows,
+            &log.rows,
+            &mut log.read.breaks,
+            &log.folded,
+        );
         let logical = log.visible_while_paused(&results.rows);
         let visible = if logical.len() == results.rows.len() {
             &layout.parts[..]
@@ -794,37 +848,27 @@ impl App {
             });
             &layout.parts[..limit]
         };
-        let h = fs + self.config.spacing as f32 + 5.;
-        let cap = (area.h / h) as usize;
+        // A sticky label takes one row only when the last viewport begins
+        // inside a group. This keeps the final line and scrollbar reachable.
+        let needs_header =
+            |part: &crate::wrapping::Piece| !part.is_label() && !log.rows[part.index].heading;
+        let at_tail = visible.len().saturating_sub(full_cap);
+        let reserve = full_cap > 1 && visible.get(at_tail).is_some_and(needs_header);
+        let cap = full_cap - usize::from(reserve);
         let delta = if area.contains(self.editor.mouse) {
             (-ui.scroll_delta() * 3.).round() as isize
         } else {
             0
         };
-        let previous = log.read.hit;
-        log.seek_hit(&results, cap);
-        if previous != log.read.hit {
-            ui.request_redraw();
-        }
-        let max = visible.len().saturating_sub(cap);
         let was_paused = log.read.top.is_some();
-        let first = log.first_piece(visible, cap, delta);
+        let current = log.first_piece(visible, cap, delta);
+        let first = self.bars.position(area, current, visible.len(), cap);
+        if first != current {
+            // Anchor the exact wrapped fragment just as wheel scrolling does.
+            log.first_piece(visible, cap, first as isize - current as isize);
+        }
         if was_paused != log.read.top.is_some() {
             ui.request_redraw();
-        }
-        if max > 0 {
-            let size = (area.h * cap as f32 / visible.len() as f32).max(16.);
-            fill(
-                ui,
-                R::new(
-                    end - 3.,
-                    area.y + (area.h - size) * first as f32 / max as f32,
-                    3.,
-                    size,
-                ),
-                1.5,
-                t.border,
-            );
         }
         if visible.is_empty() {
             sub(
@@ -845,11 +889,28 @@ impl App {
             crate::rich::Highlights::default()
         } else {
             crate::rich::Highlights::new(&self.keywords)
+        }
+        .colors(colors);
+        let start = visible[first];
+        let sticky = if !start.is_label() && !log.rows[start.index].heading && full_cap > 1 {
+            let unit = log.rows[start.index].unit;
+            log.rows
+                .binary_search_by_key(&unit, |row| row.id)
+                .ok()
+                .map(crate::wrapping::Piece::label)
+        } else {
+            None
         };
-        for (j, &part) in visible.iter().skip(first).take(cap).enumerate() {
+        let pinned = usize::from(sticky.is_some());
+        for (j, part) in sticky
+            .into_iter()
+            .chain(visible[first..].iter().copied())
+            .take(full_cap)
+            .enumerate()
+        {
             let i = part.index;
             let row = &log.rows[i];
-            let head = part.start == 0 || j == 0;
+            let head = part.is_label() || part.start == 0 || j == pinned;
             let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
             use crate::rich::{Kind, Render};
             let kind = if self.config.plain_text || !row.spans.is_empty() {
@@ -857,12 +918,11 @@ impl App {
             } else {
                 row.kind
             };
-            let color = ink(t, [t.muted, GOLD, RED, BLUE, 0xa2a9bb][row.level]);
+            let color = colors.level(row.level, t);
             let selected = log.selected == Some(row.unit);
             let hit = log.read.hit == Some(row.id) || log.read.issue == Some(row.id);
-            if row.heading {
-                let folded =
-                    log.folded.contains(&row.unit) && log.query.is_empty() && log.filter == 0;
+            if row.heading || part.is_label() {
+                let folded = log.folded.contains(&row.unit);
                 if ui.clickable(a.inset(1.), |p, hover, _| {
                     p.rounded(
                         a.inset(1.),
@@ -884,8 +944,8 @@ impl App {
                             .get(1)
                             .filter(|next| i == 0 && next.id > row.id + 1);
                         let stamp = gap.map_or_else(
-                            || crate::filters::clock(row),
-                            |next| format!("已移出 {} 行", next.id - row.id - 1).into(),
+                            || format!("T{} · {}", row.lane, &row.time()[..5]),
+                            |next| format!("已移出 {} 行", next.id - row.id - 1),
                         );
                         p.text(R::new(x + 9., a.y, 90., h), &stamp, Text::new(12., t.muted));
                         p.text(
@@ -895,7 +955,13 @@ impl App {
                         );
                     }
                     let label = R::new(x + 143., a.y, a.w - 174., h);
-                    part.mark(p, label, row.text.len(), mix(t.soft, t.accent, 0.56));
+                    let command = row.label();
+                    let range = if part.is_label() {
+                        0..command.len()
+                    } else {
+                        part.mark(p, label, row.text.len(), mix(t.soft, t.accent, 0.56));
+                        part.range()
+                    };
                     Render {
                         mono: &mut self.mono,
                         theme: t,
@@ -903,15 +969,18 @@ impl App {
                         search: pattern.as_ref(),
                         highlights: &mut highlights,
                     }
-                    .draw_command(p, label, &row.text, part.range());
+                    .draw_command(p, label, command, range);
                 }) {
-                    if log.query.is_empty() && log.filter == 0 {
-                        if folded {
-                            log.folded.remove(&row.unit);
-                        } else {
-                            log.folded.insert(row.unit);
-                        }
+                    if folded {
+                        log.folded.remove(&row.unit);
+                    } else {
+                        log.folded.insert(row.unit);
                     }
+                    if j == 0 {
+                        log.read.top = Some(row.unit);
+                        log.read.offset = crate::wrapping::LABEL_OFFSET;
+                    }
+                    ui.request_redraw();
                     log.peek = None;
                     log.reveal = true;
                     log.selected = Some(row.unit);
@@ -931,7 +1000,10 @@ impl App {
             }) {
                 self.chrome.inspect = Some((row.text.clone(), kind, 0, row.spans.clone()));
             }
-            let prev = (j > 0).then(|| &log.rows[visible[first + j - 1].index]);
+            let prev = (j > pinned)
+                .then(|| &visible[first + j - pinned - 1])
+                .filter(|p| !p.is_label())
+                .map(|p| &log.rows[p.index]);
             let same_time =
                 prev.is_some_and(|old| old.lane == row.lane && old.timestamp == row.timestamp);
             let repeated = prev.is_some_and(|old| {
@@ -1062,14 +1134,8 @@ impl App {
                 })
                 .collect();
             let cap = (list.h / 37.) as usize;
-            scroll(
-                ui,
-                list,
-                &mut pane.scroll,
-                filtered.len(),
-                cap,
-                self.editor.mouse,
-            );
+            self.bars
+                .list(ui, list, &mut pane.scroll, filtered.len(), cap);
             for (j, item) in filtered.into_iter().skip(pane.scroll).take(cap).enumerate() {
                 let row = R::new(x, list.y + j as f32 * 37., a.w - 5., 35.);
                 let path = pane.path.join(&item.name);

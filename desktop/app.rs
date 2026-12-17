@@ -48,6 +48,7 @@ pub struct App {
     pub mono: crate::mono::Mono,
     pub keywords: crate::rich::Keywords,
     pub keyword_style: usize,
+    pub picker: Option<crate::colors::Picker>,
     pub config: Config,
     pub path: Option<PathBuf>,
     pub wake: Option<EventLoopProxy<()>>,
@@ -67,8 +68,8 @@ pub struct App {
     pub confirm: Option<Confirm>,
     pub quit: bool,
     pub grid: R,
+    pub bars: crate::scrollbar::Scrollbars,
     pub selecting: bool,
-    pub key_port: String,
     pub detail: Option<usize>,
     pub detail_scroll: usize,
     pub pin_history: bool,
@@ -97,7 +98,7 @@ impl App {
             mono: Default::default(),
             keywords: crate::rich::Keywords::new(&config.log_keywords),
             keyword_style: 0,
-            key_port: config.default_port.to_string(),
+            picker: None,
             config,
             path,
             wake,
@@ -116,6 +117,7 @@ impl App {
             confirm: None,
             quit: false,
             grid: R::default(),
+            bars: Default::default(),
             selecting: false,
             detail: None,
             detail_scroll: 0,
@@ -182,6 +184,8 @@ impl App {
         }
     }
     pub fn page(&mut self, page: Page) {
+        self.bars.cancel();
+        self.picker = None;
         if page != Page::Session {
             self.remember_draft();
         }
@@ -207,11 +211,7 @@ impl App {
     pub fn form(&mut self, p: Profile, index: Option<usize>) {
         self.page(Page::Form);
         let port = if p.port == 0 {
-            if p.protocol == Protocol::Ssh {
-                self.config.default_port
-            } else {
-                23
-            }
+            p.protocol.port()
         } else {
             p.port
         };
@@ -441,7 +441,6 @@ impl App {
                     self.keywords = crate::rich::Keywords::new(&next.log_keywords);
                     self.config = next;
                     self.keyword_style = 0;
-                    self.key_port = self.config.default_port.to_string();
                     self.page(Page::Home);
                     self.notice("已导入个人配置");
                 }
@@ -499,6 +498,7 @@ impl App {
         Ok(())
     }
     pub fn set_mode(&mut self, mode: Mode) {
+        self.bars.cancel();
         let tab = &mut self.tabs[self.active];
         tab.log.hover.clear();
         tab.log.peek = None;
@@ -656,6 +656,10 @@ impl App {
             }
         }
         if key == "\x1b" {
+            if self.picker.take().is_some() {
+                self.editor.focus("");
+                return Ok(());
+            }
             if self.page == Page::Recordings && self.archive.actions {
                 self.archive.actions = false;
             } else if self.page == Page::Recordings && self.archive.detail.is_some() {
@@ -755,7 +759,15 @@ impl App {
             "title" => &mut self.template.name,
             "cmd" => &mut self.template.command,
             "category" => &mut self.template.group,
-            "default_port" => &mut self.key_port,
+            "hex" => {
+                let Some(picker) = &mut self.picker else {
+                    return Ok(());
+                };
+                self.editor.edit(&mut picker.hex, key);
+                picker.hex.truncate(picker.hex.floor_char_boundary(16));
+                picker.edit();
+                return Ok(());
+            }
             "log_keywords" => &mut self.config.log_keywords[self.keyword_style],
             "pin" => {
                 self.history_scroll = 0;
@@ -780,14 +792,8 @@ impl App {
             _ => return Ok(()),
         };
         self.editor.edit(target, key);
-        if self.page == Page::Settings {
-            match id {
-                "default_port" => self.config.default_port = self.key_port.parse().unwrap_or(22),
-                "log_keywords" => {
-                    self.keywords = crate::rich::Keywords::new(&self.config.log_keywords)
-                }
-                _ => return Ok(()),
-            }
+        if self.page == Page::Settings && id == "log_keywords" {
+            self.keywords = crate::rich::Keywords::new(&self.config.log_keywords);
             self.save();
         }
         Ok(())

@@ -41,8 +41,9 @@ impl App {
     pub fn recordings(&mut self, ui: &mut Ui, r: R) {
         let single = self.archive.query.session.is_some();
         let catalog = !single && self.archive.query.bucket.is_none();
+        let colors = self.config.colors();
         let t = if single {
-            log_theme(ui.theme)
+            colors.logs(ui.theme)
         } else {
             ui.theme
         };
@@ -160,7 +161,8 @@ impl App {
             Highlights::default()
         } else {
             Highlights::new(&self.keywords)
-        };
+        }
+        .colors(colors);
         if let Some(idx) = a.detail
             && let Some(item) = a.rows.get(idx)
         {
@@ -185,14 +187,8 @@ impl App {
             };
             let lines = crate::wrapping::ranges(&raw, (list.w / cell_width(14.)) as usize);
             let cap = (list.h / 24.) as usize;
-            scroll(
-                ui,
-                list,
-                &mut a.detail_scroll,
-                lines.len(),
-                cap,
-                self.editor.mouse,
-            );
+            self.bars
+                .list(ui, list, &mut a.detail_scroll, lines.len(), cap);
             for (i, v) in lines.iter().skip(a.detail_scroll).take(cap).enumerate() {
                 Render {
                     mono: &mut self.mono,
@@ -326,14 +322,8 @@ impl App {
         if let Some(part) = anchor {
             a.scroll = a.layout.position(part.index, part.start);
         }
-        scroll(
-            ui,
-            list,
-            &mut a.scroll,
-            a.layout.parts.len(),
-            cap,
-            self.editor.mouse,
-        );
+        self.bars
+            .list(ui, list, &mut a.scroll, a.layout.parts.len(), cap);
         if a.rows.is_empty() {
             ui.paint.text(
                 list,
@@ -366,12 +356,12 @@ impl App {
                 }
                 if single {
                     let prev = (j > 0).then(|| &a.rows[a.layout.parts[a.scroll + j - 1].index]);
-                    let color = match item.tag.split_whitespace().last() {
-                        Some("WARN") => ink(t, GOLD),
-                        Some("ERROR") => ink(t, RED),
-                        _ => t.muted,
-                    };
-                    let reveal = hover || item.heading || color != t.muted;
+                    let level =
+                        item.tag.split_whitespace().last().and_then(|name| {
+                            crate::terminal::LEVELS.iter().position(|v| *v == name)
+                        });
+                    let color = level.map_or(t.muted, |i| colors.level(i, t));
+                    let reveal = hover || item.heading || matches!(level, Some(1 | 2));
                     if head
                         && (reveal || prev.is_none_or(|p| p.time != item.time || p.tag != item.tag))
                     {
@@ -542,7 +532,7 @@ impl App {
             total += if closed { 1 } else { 1 + end - start };
             start = end;
         }
-        scroll(ui, list, &mut archive.scroll, total, cap, self.editor.mouse);
+        self.bars.list(ui, list, &mut archive.scroll, total, cap);
         let top = archive.scroll;
         let bottom = top + cap;
         let cell = |slot: usize| {

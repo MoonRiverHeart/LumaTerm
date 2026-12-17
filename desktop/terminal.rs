@@ -109,7 +109,20 @@ pub struct Line {
     pub heading: bool,
     pub kind: crate::rich::Kind,
 }
+pub const DEFAULT_OUTPUT: &str = "默认输出";
 impl Line {
+    // For output without a command the first real line anchors a display-only
+    // label. Copy, raw capture, exports and sequence numbers stay untouched.
+    pub fn starts_group(&self) -> bool {
+        self.heading || self.unit == self.id
+    }
+    pub fn label(&self) -> &str {
+        if self.heading {
+            &self.text
+        } else {
+            DEFAULT_OUTPUT
+        }
+    }
     pub fn time(&self) -> &str {
         &self.timestamp[11..]
     }
@@ -148,7 +161,7 @@ pub struct Journal {
 impl Journal {
     fn push(&mut self, text: String, spans: Vec<Span>, heading: bool) {
         self.next += 1;
-        if heading {
+        if heading || self.unit == 0 {
             self.unit = self.next;
             self.reveal = true;
             self.peek = None;
@@ -172,9 +185,10 @@ impl Journal {
                     .into(),
             ));
         }
-        if heading {
+        if self.unit == self.next {
             self.headings.push_back(self.next);
-        } else {
+        }
+        if !heading {
             self.counts[level] += 1;
         }
 
@@ -203,7 +217,7 @@ impl Journal {
         // gap after the heading is allowed, but output IDs stay monotonic.
         if self.rows.len() > 5000 {
             self.truncated = true;
-            let pinned = self.rows[0].heading && self.rows[0].id == self.rows[1].unit;
+            let pinned = self.rows[0].starts_group() && self.rows[0].id == self.rows[1].unit;
             self.evict(usize::from(pinned));
             if pinned && self.rows[0].id != self.rows[1].unit {
                 self.evict(0);
@@ -214,11 +228,12 @@ impl Journal {
         let Some(old) = self.rows.remove(index) else {
             return;
         };
-        if old.heading {
+        if old.starts_group() {
             self.headings.pop_front();
             self.markers.remove(&old.id);
             self.folded.remove(&old.id);
-        } else {
+        }
+        if !old.heading {
             self.counts[old.level] -= 1;
         }
         if self.peek == Some(old.id) {
@@ -300,8 +315,8 @@ impl Journal {
         self.rows
             .iter()
             .find(|r| r.id == self.selected.unwrap_or(self.unit))
-            .map(|r| r.text.clone())
-            .unwrap_or_else(|| "会话输出".into())
+            .map(|r| r.label().to_owned())
+            .unwrap_or_else(|| DEFAULT_OUTPUT.into())
     }
     pub fn reset(&mut self) {
         *self = Self {

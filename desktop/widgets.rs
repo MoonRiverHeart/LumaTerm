@@ -289,26 +289,6 @@ pub fn icon_btn(ui: &mut Ui, r: R, name: &str) -> bool {
     );
     click
 }
-pub fn scroll(ui: &mut Ui, rect: R, first: &mut usize, total: usize, cap: usize, mouse: [f32; 2]) {
-    if rect.contains(mouse) {
-        *first = first.saturating_add_signed((-ui.scroll_delta() * 3.).round() as isize);
-    }
-    *first = (*first).min(total.saturating_sub(cap));
-    if total > cap {
-        let h = (rect.h * cap as f32 / total as f32).max(18.);
-        fill(
-            ui,
-            R::new(
-                rect.right() - 3.,
-                rect.y + (rect.h - h) * *first as f32 / (total - cap) as f32,
-                3.,
-                h,
-            ),
-            1.5,
-            ui.theme.border,
-        );
-    }
-}
 pub fn copy(clipboard: &mut Option<arboard::Clipboard>, text: String) -> anyhow::Result<()> {
     if clipboard.is_none() {
         *clipboard = Some(arboard::Clipboard::new()?);

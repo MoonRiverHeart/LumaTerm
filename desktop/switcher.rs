@@ -206,7 +206,7 @@ impl App {
             sw.capacity = cap;
             reveal(&mut sw.first, sw.selected, cap);
         }
-        scroll(ui, list, &mut sw.first, rows.len(), cap, self.editor.mouse);
+        self.bars.list(ui, list, &mut sw.first, rows.len(), cap);
         if rows.is_empty() {
             ui.paint.text(
                 list,

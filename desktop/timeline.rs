@@ -42,14 +42,14 @@ impl Journal {
             "\x1b[5~" => self.read.page -= 1,
             "\x1b[6~" => self.read.page += 1,
             "\x1b[H" => {
-                self.read.offset = 0;
+                self.read.offset = crate::wrapping::LABEL_OFFSET;
                 self.read.top = self.rows.front().map(|r| r.id);
             }
             "\x1b[F" => self.follow(),
             "\r" if self.peek.is_some() => self.jump = self.peek,
             "\x1b[A" | "\x1b[B" => {
                 let current = self.peek.or(self.selected).unwrap_or(self.unit);
-                let mut headings = self.rows.iter().filter(|r| r.heading);
+                let mut headings = self.rows.iter().filter(|r| r.starts_group());
                 let next = if key == "\x1b[A" {
                     headings.rfind(|r| r.id < current)
                 } else {
@@ -58,7 +58,7 @@ impl Journal {
                 if let Some(id) = next.map(|r| r.id).or_else(|| {
                     self.rows
                         .iter()
-                        .find(|r| r.id == current && r.heading)
+                        .find(|r| r.id == current && r.starts_group())
                         .map(|r| r.id)
                 }) {
                     self.timeline = true;
@@ -76,7 +76,7 @@ impl Journal {
         let Some(id) = self.jump.take() else {
             return false;
         };
-        if !self.rows.iter().any(|r| r.id == id && r.heading) {
+        if !self.rows.iter().any(|r| r.id == id && r.starts_group()) {
             return false;
         }
         let mut changed = self.folded.remove(&id);
@@ -99,7 +99,7 @@ impl Journal {
         self.read.issue = None;
         self.read.paused = None;
         self.read.top = Some(id);
-        self.read.offset = 0;
+        self.read.offset = crate::wrapping::LABEL_OFFSET;
         self.read.hit = None;
         self.read.step = 0;
         self.read.page = 0;
@@ -109,7 +109,7 @@ impl Journal {
         &mut self,
         ui: &mut Ui,
         area: R,
-        mouse: [f32; 2],
+        bars: &mut crate::scrollbar::Scrollbars,
         visible: &[usize],
     ) -> (bool, Option<Tip>) {
         let t = ui.theme;
@@ -156,14 +156,7 @@ impl Journal {
             self.hover.clear();
             return (true, None);
         }
-        scroll(
-            ui,
-            list,
-            &mut self.timeline_scroll,
-            commands.len(),
-            cap,
-            mouse,
-        );
+        bars.list(ui, list, &mut self.timeline_scroll, commands.len(), cap);
         if commands.is_empty() {
             sub(
                 ui,
@@ -229,8 +222,8 @@ impl Journal {
                     &self
                         .markers
                         .get(&cmd.id)
-                        .map(|(f, s)| format!("{}  {}  {s}", symbol(*f), cmd.time()))
-                        .unwrap_or_else(|| crate::filters::clock(cmd).into_owned()),
+                        .map(|(f, s)| format!("T{}  {}  {}  {s}", cmd.lane, symbol(*f), cmd.time()))
+                        .unwrap_or_else(|| format!("T{}  ·  {}", cmd.lane, cmd.time())),
                     Text::new(11.5, t.muted),
                 );
                 let color = if !in_filter {
@@ -242,7 +235,7 @@ impl Journal {
                 };
                 p.text(
                     R::new(row.x + 32., row.y + 21., row.w - 38., 23.),
-                    &cmd.text,
+                    cmd.label(),
                     Text::new(13., color),
                 );
             }) {
@@ -277,7 +270,7 @@ impl Journal {
         };
         let t = ui.theme;
         let w = (area.w - 18.).clamp(150., 390.);
-        let mut lines = crate::library::wrap(&cmd.text, ((w - 30.) / 9.) as usize);
+        let mut lines = crate::library::wrap(cmd.label(), ((w - 30.) / 9.) as usize);
         if lines.len() > 4 {
             lines.truncate(4);
             lines[3].push('…');
@@ -298,7 +291,7 @@ impl Journal {
         sub(
             ui,
             R::new(a.x + 14., a.y + 9., w - 28., 22.),
-            &format!("{}    ·    {} 行输出", cmd.time(), n),
+            &format!("T{}  ·  {}    ·    {} 行输出", cmd.lane, cmd.time(), n),
         );
         for (i, line) in lines.iter().enumerate() {
             text(
@@ -344,21 +337,15 @@ impl crate::app::App {
         let commands = log
             .rows
             .iter()
-            .filter(|row| row.heading)
+            .filter(|row| row.starts_group())
             .collect::<Vec<_>>();
         if commands.is_empty() {
             sub(ui, list, "还没有命令");
             return;
         }
         let cap = (list.h / 74.) as usize;
-        scroll(
-            ui,
-            list,
-            &mut log.full_scroll,
-            commands.len(),
-            cap,
-            self.editor.mouse,
-        );
+        self.bars
+            .list(ui, list, &mut log.full_scroll, commands.len(), cap);
         for (i, c) in commands.iter().skip(log.full_scroll).take(cap).enumerate() {
             let y = list.y + i as f32 * 74.;
             let id = c.id;
@@ -395,7 +382,7 @@ impl crate::app::App {
                     );
                     p.text(
                         R::new(x + 174., y + 7., block.w - 262., 25.),
-                        &c.text,
+                        c.label(),
                         Text::new(15., t.text).bold(),
                     );
                     if let Some((flag, note)) = marker {
@@ -574,15 +561,16 @@ mod tests {
         let mut ui = Context::default();
         let mut pixels = Pixmap::new(240, 360).unwrap();
         let area = R::new(0., 0., 240., 360.);
+        let mut bars = crate::scrollbar::Scrollbars::default();
         let visible = log.results(false).unwrap().rows.clone();
         ui.render(&mut pixels, 1., |ui| {
-            log.rail(ui, area, [0., 0.], &visible);
+            log.rail(ui, area, &mut bars, &visible);
         });
         for event in [Event::Move(90., 102.), Event::Down, Event::Up] {
             ui.event(event);
         }
         ui.render(&mut pixels, 1., |ui| {
-            let (clicked, tip) = log.rail(ui, area, [90., 102.], &visible);
+            let (clicked, tip) = log.rail(ui, area, &mut bars, &visible);
             assert!(clicked && tip.is_none());
         });
         assert!(log.locate(&visible));
@@ -593,7 +581,7 @@ mod tests {
         assert_eq!(log.rows[expanded.rows[first]].text, "check");
         ui.event(Event::Leave);
         ui.render(&mut pixels, 1., |ui| {
-            let (_, tip) = log.rail(ui, area, [-1., -1.], &expanded.rows);
+            let (_, tip) = log.rail(ui, area, &mut bars, &expanded.rows);
             assert!(tip.is_none());
         });
         assert!(log.hover.entry.is_none());
