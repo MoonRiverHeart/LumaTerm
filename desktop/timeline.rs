@@ -92,7 +92,13 @@ impl Journal {
             area.h - if self.peek.is_some() { 75. } else { 39. },
         );
         let cap = (list.h / 51.) as usize;
-        let current = self.peek.or(self.selected).unwrap_or(self.unit);
+        // The compact rail is painted before locate() commits a jump from
+        // the expanded view. Reveal and highlight that target immediately.
+        let current = self
+            .jump
+            .or(self.peek)
+            .or(self.selected)
+            .unwrap_or(self.unit);
         if self.reveal {
             if let Ok(i) = commands.binary_search(&current) {
                 if i < self.timeline_scroll {
@@ -427,6 +433,29 @@ mod tests {
         assert_eq!(log.first_row(&results.rows, 5, 0), 0);
         assert_eq!(results.rows.len(), 32);
         assert_eq!(log.read.resume_filter, Some(("second".into(), 0)));
+    }
+
+    #[test]
+    fn expanded_timeline_jump_reveals_the_target_on_the_first_log_frame() {
+        use luma_ui::{Context, Pixmap, Scrollbars};
+        let mut log = Journal::default();
+        for name in ["build", "check", "test", "deploy"] {
+            log.command(name);
+        }
+        log.selected = Some(4);
+        log.timeline_scroll = 2;
+        log.jump = Some(1);
+        log.reveal = true;
+        let visible = log.results(false).unwrap().rows.clone();
+        let mut ctx = Context::default();
+        let mut pixels = Pixmap::new(240, 141).unwrap();
+        ctx.render(&mut pixels, 1., |ui| {
+            log.rail(ui, ui.bounds(), &mut Scrollbars::default(), &visible);
+        });
+        assert_eq!(log.timeline_scroll, 0);
+        assert!(!log.reveal);
+        log.locate(&visible);
+        assert_eq!(log.selected, Some(1));
     }
 
     #[test]

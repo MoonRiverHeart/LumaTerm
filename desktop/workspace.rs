@@ -847,6 +847,11 @@ impl App {
             tooltip = tip;
             area.w -= width + 12.;
         }
+        if log.jump.is_some() {
+            // locate() can dismiss the keyboard preview or restore a filter
+            // after the toolbar and compact timeline have already been drawn.
+            ui.request_redraw();
+        }
         if log.locate(visible) {
             // Restore the command's full geometry before anchoring the viewport.
             results = log.results(only).expect("the same or a cleared filter");
