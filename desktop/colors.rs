@@ -1,7 +1,7 @@
 //! Only overrides are persisted. Each preset keeps its own choices, and
 //! changing one role never rewrites the source text or terminal ANSI runs.
 use crate::{app::App, config::Config, widgets::*};
-use luma_ui::{Color, Text as Label, Theme, Ui, mix};
+use luma_ui::{Color, Text as Label, Theme, Ui, mix, parse_hex as parse};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,13 +133,6 @@ pub struct Picker {
     base: Theme,
 }
 
-fn parse(hex: &str) -> Option<Color> {
-    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(s, 16).ok()
-}
 impl Picker {
     pub fn new(cfg: &Config) -> Self {
         let mut p = Self {
@@ -165,14 +158,6 @@ impl Picker {
         }
     }
 }
-
-const CHIPS: [Color; 40] = [
-    0xffffff, 0xcbd5e1, 0x94a3b8, 0x64748b, 0x475569, 0x334155, 0x1e293b, 0x131519, 0x0e141d,
-    0x000000, 0xffb6bd, 0xffbf98, 0xffe4a1, 0xd4eda3, 0x9fe8bd, 0x85e7de, 0x99ddff, 0xabc5ff,
-    0xc7b3ff, 0xffb6ef, 0xff747c, 0xff9c56, 0xf6cb51, 0xa3cf54, 0x38d795, 0x2fd9c6, 0x56c6f5,
-    0x6699ff, 0xa382ff, 0xea7ac5, 0xb52640, 0xb64c15, 0x89560b, 0x42751e, 0x08703c, 0x00766b,
-    0x075e86, 0x204dac, 0x6941bc, 0xa12679,
-];
 
 impl App {
     pub fn color_settings(&mut self, ui: &mut Ui, r: R) {
@@ -225,27 +210,7 @@ impl App {
             );
             let selected = role == picker.role;
             let c = picker.colors.resolve(role, picker.base);
-            if ui.clickable(a, |p, h, _| {
-                p.rounded(
-                    a,
-                    8.,
-                    if selected {
-                        t.accent
-                    } else if h {
-                        t.muted
-                    } else {
-                        t.border
-                    },
-                );
-                p.rounded(a.inset(1.), 7., if selected { t.soft } else { t.surface });
-                p.circle(a.x + 21., a.cy(), 9., t.border);
-                p.circle(a.x + 21., a.cy(), 8., c);
-                p.text(
-                    R::new(a.x + 40., a.y, a.w - 48., a.h),
-                    label,
-                    Label::new(14., if selected { t.accent } else { t.text }),
-                );
-            }) {
+            if ui.color_swatch(a, label, c, selected) {
                 picker.choose(role);
                 self.editor.focus("");
                 ui.request_redraw();
@@ -254,64 +219,29 @@ impl App {
         let w = (r.w * 0.5 - 14.).min(398.);
         let top = y + 224.;
         let value = picker.colors.resolve(picker.role, picker.base);
-        fill(ui, R::new(x, top, 41., 37.), 7., t.border);
-        fill(ui, R::new(x + 1., top + 1., 39., 35.), 6., value);
-        self.editor.field(
-            ui,
-            "hex",
-            R::new(x + 50., top, w - 146., 37.),
-            &picker.hex,
-            "#RRGGBB",
-        );
-        if !valid {
-            fill(
+        let chosen = ui.color_picker_with(R::new(x, top, w, 324.), value, |ui, field| {
+            let input = R::new(field.x, field.y, field.w - 96., field.h);
+            self.editor.field(ui, "hex", input, &picker.hex, "#RRGGBB");
+            if !valid {
+                fill(
+                    ui,
+                    R::new(input.x + 5., input.bottom() - 2., input.w - 10., 2.),
+                    0.,
+                    ink(t, RED),
+                );
+            }
+            if ghost(
                 ui,
-                R::new(x + 55., top + 35., w - 156., 2.),
-                0.,
-                ink(t, RED),
-            );
-        }
-        if ghost(ui, R::new(x + w - 91., top, 91., 37.), "恢复默认") {
-            picker.set(None);
+                R::new(field.right() - 91., top, 91., field.h),
+                "恢复默认",
+            ) {
+                picker.set(None);
+                self.editor.focus("");
+            }
+        });
+        if let Some(color) = chosen {
+            picker.set(Some(color));
             self.editor.focus("");
-            ui.request_redraw();
-        }
-        let sw = (w + 5.) / 10.;
-        for (i, &c) in CHIPS.iter().enumerate() {
-            let chip = R::new(
-                x + (i % 10) as f32 * sw,
-                top + 56. + (i / 10) as f32 * 32.,
-                sw - 5.,
-                27.,
-            );
-            if ui.clickable(chip, |p, hover, _| {
-                let selected = hover || c == value;
-                p.rounded(chip, 6., if selected { t.text } else { t.border });
-                p.rounded(chip.inset(if selected { 2. } else { 1. }), 5., c);
-            }) {
-                picker.set(Some(c));
-                self.editor.focus("");
-                ui.request_redraw();
-            }
-        }
-        let mut components = value.to_be_bytes();
-        for (i, label) in ["R", "G", "B"].iter().enumerate() {
-            let by = top + 204. + i as f32 * 42.;
-            let mut v = f32::from(components[i + 1]);
-            sub(ui, R::new(x, by, 24., 30.), label);
-            if ui.at(R::new(x + 25., by, w - 74., 30.), |ui| {
-                ui.slider(&mut v, 0.0..=255.0)
-            }) {
-                components[i + 1] = v.round() as u8;
-                picker.set(Some(u32::from_be_bytes(components)));
-                self.editor.focus("");
-                ui.request_redraw();
-            }
-            ui.paint.text(
-                R::new(x + w - 44., by, 44., 30.),
-                &format!("{v:.0}"),
-                Label::new(13., t.muted).right(),
-            );
         }
         let a = R::new(x + w + 26., top, r.w - w - 26., 324.);
         let c = picker.colors;

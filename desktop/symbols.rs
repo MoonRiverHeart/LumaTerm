@@ -9,9 +9,10 @@ static PROMPT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
     FontRef::try_from_slice(include_bytes!("fonts/LumaTermPromptSymbols.ttf")).unwrap()
 });
 
-pub fn private(ch: char) -> bool {
-    matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')
-}
+use luma_ui::rich::SymbolFont;
+pub use luma_ui::rich::is_private_use as private;
+
+pub type Mono = luma_ui::rich::Mono<Symbols>;
 
 pub struct Symbols {
     installed: Database,
@@ -19,8 +20,8 @@ pub struct Symbols {
     bytes: usize,
 }
 
-impl Symbols {
-    pub fn new(db: &Database) -> Self {
+impl SymbolFont for Symbols {
+    fn new(db: &Database) -> Self {
         // Keep font locations only. Reuse the terminal's system font scan.
         let mut installed = Database::new();
         for face in db.faces() {
@@ -40,7 +41,7 @@ impl Symbols {
         }
     }
 
-    pub fn draw(&mut self, p: &mut Painter, r: Rect, ch: char, color: Color) -> bool {
+    fn draw(&mut self, p: &mut Painter, r: Rect, ch: char, color: Color) -> bool {
         // Round both edges so powerline separators meet their neighbours at
         // fractional display scales (e.g. 125% in Windows).
         let s = p.scale();

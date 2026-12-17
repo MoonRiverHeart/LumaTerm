@@ -532,7 +532,7 @@ impl App {
                         cell.contents(),
                         fs,
                         fg,
-                        crate::mono::Face {
+                        luma_ui::rich::Face {
                             bold: cell.bold(),
                             italic: cell.italic(),
                         },
@@ -884,13 +884,10 @@ impl App {
             });
             &layout.parts[..limit]
         };
-        // A sticky label takes one row only when the last viewport begins
-        // inside a group. This keeps the final line and scrollbar reachable.
-        let needs_header =
-            |part: &crate::wrapping::Piece| !part.is_label() && !log.rows[part.index].heading;
-        let at_tail = visible.len().saturating_sub(full_cap);
-        let reserve = full_cap > 1 && visible.get(at_tail).is_some_and(needs_header);
-        let cap = full_cap - usize::from(reserve);
+        let list = luma_ui::StickyList::new(visible, full_cap, |part| {
+            !part.is_label() && !log.rows[part.index].heading
+        });
+        let cap = list.capacity();
         let delta = if area.contains(self.editor.mouse) {
             (-ui.scroll_delta() * 3.).round() as isize
         } else {
@@ -927,21 +924,21 @@ impl App {
             crate::rich::Highlights::new(&self.keywords)
         }
         .colors(colors);
-        let start = visible[first];
-        let sticky = if !start.is_label() && !log.rows[start.index].heading && full_cap > 1 {
-            let unit = log.rows[start.index].unit;
+        let window = list.window(first, |part| {
+            let row = &log.rows[part.index];
+            if part.is_label() || row.heading {
+                return None;
+            }
             log.rows
-                .binary_search_by_key(&unit, |row| row.id)
+                .binary_search_by_key(&row.unit, |row| row.id)
                 .ok()
                 .map(crate::wrapping::Piece::label)
-        } else {
-            None
-        };
-        let pinned = usize::from(sticky.is_some());
-        for (j, part) in sticky
+        });
+        let pinned = usize::from(window.header.is_some());
+        for (j, part) in window
+            .header
             .into_iter()
-            .chain(visible[first..].iter().copied())
-            .take(full_cap)
+            .chain(window.body.iter().copied())
             .enumerate()
         {
             let i = part.index;
@@ -958,22 +955,12 @@ impl App {
             let selected = log.selected == Some(row.unit);
             let hit = log.read.hit == Some(row.id) || log.read.issue == Some(row.id);
             if row.heading || part.is_label() {
-                let folded = log.folded.contains(&row.unit);
-                if ui.clickable(a.inset(1.), |p, hover, _| {
-                    p.rounded(
-                        a.inset(1.),
-                        5.,
-                        if hit {
-                            mix(t.surface, ink(t, GOLD), 0.22)
-                        } else if selected || hover {
-                            mix(t.surface, t.accent, if selected { 0.20 } else { 0.11 })
-                        } else {
-                            t.soft
-                        },
-                    );
-                    if selected {
-                        p.rounded(R::new(x, a.y + 1., 3., h - 2.), 1., t.accent);
-                    }
+                let header = luma_ui::FoldHeader {
+                    selected,
+                    highlight: hit.then(|| ink(t, GOLD)),
+                    toggle_x: head.then_some(105.),
+                };
+                if ui.fold_header(a, row.unit, &mut log.folded, header, |p| {
                     if head {
                         let gap = log
                             .rows
@@ -984,11 +971,6 @@ impl App {
                             |next| format!("已移出 {} 行", next.id - row.id - 1),
                         );
                         p.text(R::new(x + 9., a.y, 90., h), &stamp, Text::new(12., t.muted));
-                        p.text(
-                            R::new(x + 105., a.y, 21., h),
-                            if folded { "+" } else { "−" },
-                            Text::new(16., t.accent),
-                        );
                     }
                     let label = R::new(x + 143., a.y, a.w - 174., h);
                     let command = row.label();
@@ -1007,11 +989,6 @@ impl App {
                     }
                     .draw_command(p, label, command, range);
                 }) {
-                    if folded {
-                        log.folded.remove(&row.unit);
-                    } else {
-                        log.folded.insert(row.unit);
-                    }
                     if j == 0 {
                         log.read.top = Some(row.unit);
                         log.read.offset = crate::wrapping::LABEL_OFFSET;

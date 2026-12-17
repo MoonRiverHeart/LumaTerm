@@ -9,7 +9,6 @@ mod files;
 mod filters;
 mod lanes;
 mod library;
-mod mono;
 mod motion;
 #[cfg(test)]
 mod perf;
@@ -17,7 +16,8 @@ mod reading;
 mod recordings;
 mod resume;
 mod rich;
-mod scrollbar;
+#[cfg(test)]
+mod scrolling_tests;
 mod session;
 mod switcher;
 mod symbols;

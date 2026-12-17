@@ -1,102 +1,52 @@
 use super::{
-    Keywords, Kind, TOKENS,
-    contrast::readable,
-    keyword,
+    Keywords, Kind, TOKENS, keyword,
     keywords::{Hint, hints},
 };
 use crate::colors::{Colors, Role};
-use crate::{
-    mono::{Face, Mono},
-    terminal::Span,
-    widgets::*,
-    workspace::ansi,
-};
-use luma_ui::{Color, Painter, Text, Theme, mix};
+use crate::{symbols::Mono, terminal::Span, widgets::*, workspace::ansi};
+pub use luma_ui::rich::cell_width;
+use luma_ui::rich::{Face, Grid, RichText, Run, Style, readable};
+use luma_ui::{Painter, Text, Theme, mix};
 use regex::Regex;
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-pub fn cell_width(size: f32) -> f32 {
-    ((size - 0.5).max(11.) * 0.605).round()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Style {
-    fg: Color,
-    bg: Option<Color>,
-    face: Face,
-    underline: bool,
-}
-
-impl Style {
-    fn normal(fg: Color) -> Self {
-        Self {
-            fg,
-            bg: None,
-            face: Face::default(),
-            underline: false,
-        }
-    }
-    fn bold(fg: Color) -> Self {
-        let mut style = Self::normal(fg);
-        style.face.bold = true;
-        style
-    }
-    fn italic(fg: Color) -> Self {
-        let mut style = Self::normal(fg);
-        style.face.italic = true;
-        style
-    }
-    fn underlined(fg: Color) -> Self {
-        Self {
-            underline: true,
-            ..Self::normal(fg)
-        }
-    }
-    fn custom(group: usize, t: Theme, colors: &Colors) -> Self {
-        let color = colors.keyword(group, t);
-        match group {
-            1 => Self::italic(color),
-            3 => Self::underlined(color),
-            _ => Self::bold(color),
-        }
-    }
-    fn hint(hint: Hint, t: Theme, colors: &Colors) -> Self {
-        match hint {
-            Hint::Failure => Self::bold(colors.level(2, t)),
-            Hint::Success => Self::bold(colors.get(Role::Success, ink(t, 0x9bb8ac))),
-            Hint::Warning => Self::bold(colors.level(1, t)),
-            Hint::Tip => Self::italic(t.accent),
-            Hint::Link => Self::underlined(colors.get(Role::Link, t.accent)),
-            Hint::Location => Self::normal(mix(t.accent, t.text, 0.22)),
-            Hint::Measure => Self::normal(colors.get(Role::Number, ink(t, GOLD))),
-        }
-    }
-    fn terminal(span: &Span, t: Theme) -> Self {
-        let mut fg = ansi(span.fg, t.text);
-        let mut bg = ansi(span.bg, t.background);
-        if span.inverse {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if span.dim {
-            fg = mix(fg, bg, 0.38);
-        }
-        Self {
-            fg: readable(fg, bg, span.dim),
-            bg: (span.inverse || span.bg != vt100::Color::Default).then_some(bg),
-            face: Face {
-                bold: span.bold,
-                italic: span.italic,
-            },
-            underline: span.underline,
-        }
+fn custom(group: usize, t: Theme, colors: &Colors) -> Style {
+    let color = colors.keyword(group, t);
+    match group {
+        1 => Style::italic(color),
+        3 => Style::underlined(color),
+        _ => Style::bold(color),
     }
 }
-
-struct Run {
-    range: Range<usize>,
-    style: Style,
+fn hint_style(hint: Hint, t: Theme, colors: &Colors) -> Style {
+    match hint {
+        Hint::Failure => Style::bold(colors.level(2, t)),
+        Hint::Success => Style::bold(colors.get(Role::Success, ink(t, 0x9bb8ac))),
+        Hint::Warning => Style::bold(colors.level(1, t)),
+        Hint::Tip => Style::italic(t.accent),
+        Hint::Link => Style::underlined(colors.get(Role::Link, t.accent)),
+        Hint::Location => Style::normal(mix(t.accent, t.text, 0.22)),
+        Hint::Measure => Style::normal(colors.get(Role::Number, ink(t, GOLD))),
+    }
+}
+fn terminal_style(span: &Span, t: Theme) -> Style {
+    let mut fg = ansi(span.fg, t.text);
+    let mut bg = ansi(span.bg, t.background);
+    if span.inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if span.dim {
+        fg = mix(fg, bg, 0.38);
+    }
+    Style {
+        fg: readable(fg, bg, span.dim),
+        bg: (span.inverse || span.bg != vt100::Color::Default).then_some(bg),
+        face: Face {
+            bold: span.bold,
+            italic: span.italic,
+        },
+        underline: span.underline,
+    }
 }
 
 /// Frame-local scratch space. Use one per visible list. The source rows,
@@ -106,10 +56,8 @@ struct Run {
 pub struct Highlights<'k> {
     colors: Colors,
     keywords: Option<&'k Keywords>,
-    custom: Vec<Run>,
+    rich: RichText,
     key: Option<(usize, usize, Kind)>,
-    syntax: Vec<Run>,
-    matches: Vec<Range<usize>>,
 }
 
 impl<'k> Highlights<'k> {
@@ -130,48 +78,23 @@ impl<'k> Highlights<'k> {
             return;
         }
         self.key = Some(key);
-        self.matches.clear();
-        if let Some(re) = search {
-            for m in re.find_iter(line).filter(|m| !m.is_empty()) {
-                if let Some(last) = self.matches.last_mut()
-                    && last.end == m.start()
-                {
-                    last.end = m.end();
-                } else {
-                    self.matches.push(m.range());
-                }
-            }
-        }
-        self.syntax.clear();
-        self.custom.clear();
-        if kind == Kind::Raw {
-            return;
-        }
-        if let Some(keywords) = self.keywords {
-            for (range, group) in keywords.find(line) {
-                let style = Style::custom(group, theme, &self.colors);
-                if let Some(last) = self.custom.last_mut()
-                    && last.range.end == range.start
-                    && last.style == style
-                {
-                    last.range.end = range.end;
-                } else {
-                    self.custom.push(Run { range, style });
-                }
-            }
-        }
+        self.rich.search(line, search);
+        self.rich.syntax.clear();
+        let keywords = self.keywords.filter(|_| kind != Kind::Raw);
+        self.rich
+            .highlight(line, keywords, |group| custom(group, theme, &self.colors));
         match kind {
             Kind::Plain => {
                 for (range, hint) in hints(line) {
-                    self.syntax.push(Run {
+                    self.rich.syntax.push(Run {
                         range,
-                        style: Style::hint(hint, theme, &self.colors),
+                        style: hint_style(hint, theme, &self.colors),
                     });
                 }
             }
             Kind::Pair => {
                 if let Some(i) = line.find([':', '：', '=']) {
-                    self.syntax.push(Run {
+                    self.rich.syntax.push(Run {
                         range: 0..i,
                         style: Style::normal(theme.accent),
                     });
@@ -181,7 +104,7 @@ impl<'k> Highlights<'k> {
                 for token in TOKENS.find_iter(line) {
                     let style = syntax(line, token, kind, theme, &self.colors);
                     if style != Style::normal(theme.text) {
-                        self.syntax.push(Run {
+                        self.rich.syntax.push(Run {
                             range: token.range(),
                             style,
                         });
@@ -280,8 +203,8 @@ impl Render<'_, '_> {
         let kind = if spans.is_empty() { kind } else { Kind::Raw };
         self.highlights.prepare(value, kind, t, self.search);
         if part.len() == value.len()
-            && self.highlights.matches.is_empty()
-            && self.highlights.custom.is_empty()
+            && self.highlights.rich.matches.is_empty()
+            && self.highlights.rich.custom.is_empty()
             && self.aligned(p, area, value, kind)
         {
             return;
@@ -306,75 +229,34 @@ impl Render<'_, '_> {
             Kind::Add | Kind::Remove => Style::normal(kind.color(t)),
             _ => Style::normal(t.text),
         };
-        let cw = cell_width(self.size);
-        let fs = (self.size - 0.5).max(11.);
-        let mut x = area.x;
-        let runs = &self.highlights.syntax;
-        let custom = &self.highlights.custom;
-        let hits = &self.highlights.matches;
-        let mut mark = custom.partition_point(|s| s.range.end <= range.start);
-        let mut active_style = None;
-        let mut run = runs.partition_point(|s| s.range.end <= range.start);
-        let mut native = spans.partition_point(|s| s.end <= range.start);
-        let mut hit = hits.partition_point(|s| s.end <= range.start);
-        let mut draw = |i: usize, glyph: &str, columns: usize| {
-            if columns == 0 || x >= area.right() {
-                return;
-            }
-            let start = i + range.start;
-            while runs.get(run).is_some_and(|s| s.range.end <= start) {
-                run += 1;
-            }
-            while custom.get(mark).is_some_and(|s| s.range.end <= start) {
-                mark += 1;
-            }
-            while spans.get(native).is_some_and(|s| s.end <= start) {
-                native += 1;
-                active_style = None;
-            }
-            while hits.get(hit).is_some_and(|s| s.end <= start) {
-                hit += 1;
-            }
-            let style = if let Some(s) = spans.get(native).filter(|s| s.start <= start) {
-                *active_style.get_or_insert_with(|| Style::terminal(s, t))
-            } else if let Some(s) = custom
-                .get(mark)
-                .filter(|s| s.range.start < start + glyph.len())
-            {
-                s.style
-            } else if let Some(s) = runs.get(run).filter(|s| s.range.start <= start) {
-                s.style
-            } else {
-                base
-            };
-            let w = (columns as f32 * cw).min(area.right() - x);
-            let r = R::new(x, area.y, w, area.h);
-            if let Some(bg) = style.bg {
-                p.rounded(r, 0., bg);
-            }
-            let mut fg = style.fg;
-            if hits.get(hit).is_some_and(|s| s.start < start + glyph.len()) {
-                let bg = mix(style.bg.unwrap_or(t.background), ink(t, GOLD), 0.40);
-                p.rounded(R::new(x, r.y + 2., w, r.h - 4.), 0., bg);
-                fg = readable(fg, bg, false);
-            }
-            if glyph != " " && glyph != "\t" {
-                self.mono.draw_styled(p, r, glyph, fs, fg, style.face);
-            }
-            if style.underline {
-                p.rounded(R::new(x, r.bottom() - 2., w, 1.), 0., style.fg);
-            }
-            x += w;
-        };
-        if part.is_ascii() {
-            for (i, byte) in part.bytes().enumerate() {
-                draw(i, &part[i..i + 1], if byte == b'\t' { 4 } else { 1 });
-            }
-        } else {
-            for (i, glyph) in part.grapheme_indices(true) {
-                draw(i, glyph, if glyph == "\t" { 4 } else { glyph.width() });
-            }
+        let rich = &mut self.highlights.rich;
+        // Resolve only visible ANSI colours, even on very long logical lines.
+        if kind == Kind::Raw {
+            rich.syntax.clear();
+            let start = spans.partition_point(|s| s.end <= range.start);
+            rich.syntax.extend(
+                spans[start..]
+                    .iter()
+                    .take_while(|s| s.start < range.end)
+                    .map(|s| Run {
+                        range: s.start..s.end,
+                        style: terminal_style(s, t),
+                    }),
+            );
         }
+        rich.draw(
+            p,
+            self.mono,
+            area,
+            value,
+            range,
+            Grid {
+                size: self.size,
+                base,
+                background: t.background,
+                highlight: ink(t, GOLD),
+            },
+        );
     }
 
     // Keep the compact aligned table/key-value layout only when all columns
@@ -468,7 +350,7 @@ mod tests {
             dim: true,
             ..Span::default()
         };
-        let style = Style::terminal(&span, t);
+        let style = terminal_style(&span, t);
         let red = ansi(span.fg, t.text);
         assert_eq!(style.fg, readable(mix(0x0a141e, red, 0.38), red, true));
         assert_eq!(style.bg, Some(red));
@@ -488,18 +370,18 @@ mod tests {
         let line = "设备 失败 Connection reset 延迟 HTTP 503";
         let re = Regex::new("503").unwrap();
         h.prepare(line, Kind::Plain, t, Some(&re));
-        assert_eq!(h.syntax.len(), 1);
-        assert_eq!(&line[h.syntax[0].range.clone()], "失败");
-        assert_eq!(h.custom.len(), 4);
-        assert!(h.custom[0].style.face.bold);
-        assert!(h.custom[1].style.face.italic);
-        assert_eq!(h.custom[2].style.fg, ink(t, GOLD));
-        assert!(h.custom[3].style.underline);
+        assert_eq!(h.rich.syntax.len(), 1);
+        assert_eq!(&line[h.rich.syntax[0].range.clone()], "失败");
+        assert_eq!(h.rich.custom.len(), 4);
+        assert!(h.rich.custom[0].style.face.bold);
+        assert!(h.rich.custom[1].style.face.italic);
+        assert_eq!(h.rich.custom[2].style.fg, ink(t, GOLD));
+        assert!(h.rich.custom[3].style.underline);
         h.prepare(line, Kind::Log, t, Some(&re));
-        assert_eq!(h.custom.len(), 4);
+        assert_eq!(h.rich.custom.len(), 4);
         h.prepare(line, Kind::Raw, t, Some(&re));
-        assert!(h.syntax.is_empty() && h.custom.is_empty());
-        assert_eq!(&line[h.matches[0].clone()], "503");
+        assert!(h.rich.syntax.is_empty() && h.rich.custom.is_empty());
+        assert_eq!(&line[h.rich.matches[0].clone()], "503");
     }
 
     #[test]
@@ -592,7 +474,7 @@ mod tests {
                 pixels.data()[i + 2],
             ])
         };
-        assert!(highlights.custom.is_empty());
+        assert!(highlights.rich.custom.is_empty());
         // Default cells keep the terminal palette even in a detected diff.
         assert_eq!(color(2, 0), t.background);
         assert_eq!(color(33, 24), t.background);
@@ -613,12 +495,13 @@ mod tests {
         highlights.prepare(&line, Kind::Json, t, Some(&search));
         let tail = line.find('尾').unwrap();
         let token = highlights
+            .rich
             .syntax
             .iter()
             .find(|s| s.range.contains(&tail))
             .unwrap();
         assert_eq!(token.style.fg, ink(t, 0x9bb8ac));
-        assert_eq!(highlights.matches.len(), 1);
-        assert_eq!(&line[highlights.matches[0].clone()], "a尾声");
+        assert_eq!(highlights.rich.matches.len(), 1);
+        assert_eq!(&line[highlights.rich.matches[0].clone()], "a尾声");
     }
 }

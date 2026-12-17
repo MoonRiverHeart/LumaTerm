@@ -10,7 +10,7 @@ name = "lumaterm"
 path = "desktop/main.rs"
 
 [dependencies]
-luma-ui = { git = "https://github.com/MoonRiverHeart/luma-ui.git", rev = "f6b9169d04a0d644272d5a72758d4e27643e4b2a", default-features = false, features = ["snapshot"] }
+luma-ui = { git = "https://github.com/MoonRiverHeart/luma-ui.git", rev = "772e654ca4eba0773aedf9fa0b23d6ac4d89b01a", default-features = false, features = ["snapshot", "rich-text"] }
 winit = "0.30"
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
@@ -30,7 +30,6 @@ anyhow = "1"
 encoding_rs = "0.8"
 zeroize = "1"
 unicode-width = "0.2"
-unicode-segmentation = "1"
 fontdb = "0.24"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

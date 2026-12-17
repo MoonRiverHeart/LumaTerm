@@ -123,7 +123,7 @@ pub fn button(ui: &mut Ui, r: R, s: &str, k: usize) -> bool {
     let t = ui.theme;
     let mut state = (false, false);
     let clicked = ui.clickable(r, |_, h, d| state = (h, d));
-    let (hover, press) = crate::motion::control(ui, r, state);
+    let (hover, press) = ui.control_motion(r, state);
     let p = &mut ui.paint;
     let (bg, fg) = match k {
         1 => (
@@ -271,7 +271,7 @@ pub fn icon_btn(ui: &mut Ui, r: R, name: &str) -> bool {
     let t = ui.theme;
     let mut state = (false, false);
     let click = ui.clickable(r, |_, h, d| state = (h, d));
-    let (hover, press) = crate::motion::control(ui, r, state);
+    let (hover, press) = ui.control_motion(r, state);
     if hover > 0.01 {
         fill(
             ui,
@@ -464,7 +464,7 @@ impl Editor {
 
 /// Reveal the first hit even if it starts beyond the visible column.
 pub fn matched_text(
-    mono: &mut crate::mono::Mono,
+    mono: &mut crate::symbols::Mono,
     p: &mut Painter,
     area: R,
     value: &str,

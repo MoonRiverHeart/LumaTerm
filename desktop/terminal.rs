@@ -142,7 +142,7 @@ pub struct Journal {
     pub jump: Option<u64>,
     pub reveal: bool,
     pub timeline_scroll: usize,
-    pub hover: crate::timeline::Hover,
+    pub hover: luma_ui::HoverDelay,
     pub rows: VecDeque<Line>,
     pub unit: u64,
     pub folded: HashSet<u64>,

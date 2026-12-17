@@ -3,10 +3,10 @@ use crate::widgets::*;
 use luma_ui::{Color, Theme};
 use regex::Regex;
 use std::sync::LazyLock;
-mod contrast;
 mod keywords;
 mod render;
-pub use keywords::{KEYWORD_STYLES, Keywords};
+pub use keywords::KEYWORD_STYLES;
+pub use luma_ui::rich::Keywords;
 pub use render::{Highlights, Render, cell_width};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]

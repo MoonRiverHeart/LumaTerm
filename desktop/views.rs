@@ -9,7 +9,7 @@ use std::time::Duration;
 
 impl App {
     pub fn view(&mut self, ui: &mut Ui) {
-        crate::motion::begin(self.config.animations);
+        ui.set_control_animations(self.config.animations);
         let base = palette(self.config.palette);
         // Reset and cancel stay readable even for low-contrast custom pairs.
         ui.theme = if self.picker.is_some() {
@@ -21,25 +21,7 @@ impl App {
         self.contents(ui);
         self.bars.paint(ui);
 
-        // Paint inside the client area, after all overlays, without changing
-        // the resize handles or the number of columns in the terminal.
-        let t = ui.theme;
-        let edge = if self.chrome.inactive {
-            t.border
-        } else {
-            mix(t.border, t.accent, 0.42)
-        };
-        let b = ui.bounds();
-        let scale = ui.paint.scale();
-        let w = scale.round().max(1.) / scale;
-        for side in [
-            R::new(0., 0., b.w, w),
-            R::new(0., b.h - w, b.w, w),
-            R::new(0., w, w, b.h - 2. * w),
-            R::new(b.w - w, w, w, b.h - 2. * w),
-        ] {
-            fill(ui, side, 0., edge);
-        }
+        ui.window_frame(!self.chrome.inactive);
     }
 
     fn contents(&mut self, ui: &mut Ui) {
@@ -183,7 +165,7 @@ impl App {
             let area = R::new(9., y(i), r.w - 18., 39.);
             let mut state = (false, false);
             let go = ui.clickable(area, |_, h, d| state = (h, d));
-            let (hover, _) = crate::motion::control(ui, area, state);
+            let (hover, _) = ui.control_motion(area, state);
             let active = selected == i;
             fill(
                 ui,

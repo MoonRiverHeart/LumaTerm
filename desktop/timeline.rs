@@ -1,36 +1,7 @@
 use crate::{terminal::Journal, widgets::*};
-use luma_ui::{Text, Ui, mix};
-use std::time::{Duration, Instant};
+use luma_ui::{Text, TimelineItem, Ui};
+use std::time::Instant;
 
-/// Only an actual pointer hover can produce a tooltip. Keyboard preview
-/// and selected unit are separate and never hold a popup open.
-#[derive(Default)]
-pub struct Hover {
-    entry: Option<(u64, Instant)>,
-    dismissed: bool,
-}
-impl Hover {
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-    fn update(&mut self, target: Option<u64>, clicked: bool, now: Instant) -> Option<Duration> {
-        let Some(id) = target else {
-            self.clear();
-            return None;
-        };
-        if self.entry.is_none_or(|(previous, _)| previous != id) {
-            self.entry = Some((id, now));
-            self.dismissed = false;
-        }
-        self.dismissed |= clicked;
-        if self.dismissed {
-            return None;
-        }
-        Some(
-            Duration::from_millis(320).saturating_sub(now.saturating_duration_since(self.entry?.1)),
-        )
-    }
-}
 pub struct Tip {
     pub id: u64,
     y: f32,
@@ -109,7 +80,7 @@ impl Journal {
         &mut self,
         ui: &mut Ui,
         area: R,
-        bars: &mut crate::scrollbar::Scrollbars,
+        bars: &mut luma_ui::Scrollbars,
         visible: &[usize],
     ) -> (bool, Option<Tip>) {
         let t = ui.theme;
@@ -179,66 +150,29 @@ impl Journal {
             let row = R::new(list.x, list.y + i as f32 * 51., list.w - 6., 50.);
             let active = current == cmd.id;
             let in_filter = (self.query.is_empty() && self.filter == 0)
-                || visible.binary_search(&pos).is_ok()
-                || visible.iter().any(|&idx| self.rows[idx].unit == cmd.id);
-            let dot = row.x + 12.;
-            let center = row.y + 14.;
-            let start = if i == 0 { center } else { row.y };
-            let bottom = if i + 1 == cap || i + 1 + self.timeline_scroll == commands.len() {
-                center
-            } else {
-                row.bottom() + 1.
+                || visible
+                    .binary_search_by_key(&cmd.id, |&idx| self.rows[idx].unit)
+                    .is_ok();
+            let stamp = self
+                .markers
+                .get(&cmd.id)
+                .map(|(f, s)| format!("T{}  {}  {}  {s}", cmd.lane, symbol(*f), cmd.time()))
+                .unwrap_or_else(|| format!("T{}  ·  {}", cmd.lane, cmd.time()));
+            let node = TimelineItem {
+                stamp: &stamp,
+                title: cmd.label(),
+                selected: active,
+                muted: !in_filter,
             };
-            if ui.clickable(row, |p, h, _| {
-                if h {
-                    hovered = Some(Tip {
-                        id: cmd.id,
-                        y: row.cy(),
-                    });
-                }
-                if active || h {
-                    p.rounded(
-                        R::new(row.x + 22., row.y, row.w - 22., row.h - 3.),
-                        7.,
-                        if active {
-                            mix(t.background, t.accent, 0.15)
-                        } else {
-                            t.soft
-                        },
-                    );
-                }
-                p.line(&[(dot, start), (dot, bottom)], 1., t.border);
-                p.circle(
-                    dot,
-                    center,
-                    if active { 4.5 } else { 3. },
-                    if active { t.accent } else { t.muted },
-                );
-                if !active {
-                    p.circle(dot, center, 1.75, t.background);
-                }
-                p.text(
-                    R::new(row.x + 32., row.y + 3., row.w - 38., 20.),
-                    &self
-                        .markers
-                        .get(&cmd.id)
-                        .map(|(f, s)| format!("T{}  {}  {}  {s}", cmd.lane, symbol(*f), cmd.time()))
-                        .unwrap_or_else(|| format!("T{}  ·  {}", cmd.lane, cmd.time())),
-                    Text::new(11.5, t.muted),
-                );
-                let color = if !in_filter {
-                    t.muted
-                } else if active {
-                    t.accent
-                } else {
-                    t.text
-                };
-                p.text(
-                    R::new(row.x + 32., row.y + 21., row.w - 38., 23.),
-                    cmd.label(),
-                    Text::new(13., color),
-                );
-            }) {
+            let last = i + 1 == cap || i + 1 + self.timeline_scroll == commands.len();
+            let response = ui.timeline_item(row, node, i == 0, last);
+            if response.hovered {
+                hovered = Some(Tip {
+                    id: cmd.id,
+                    y: row.cy(),
+                });
+            }
+            if response.clicked {
                 clicked = true;
                 self.jump = Some(cmd.id);
             }
@@ -334,11 +268,7 @@ impl crate::app::App {
         }
         let log = &mut tab.log;
         let list = R::new(r.x, r.y + 58., r.w, r.h - 58.);
-        let commands = log
-            .rows
-            .iter()
-            .filter(|row| row.starts_group())
-            .collect::<Vec<_>>();
+        let commands = &log.headings;
         if commands.is_empty() {
             sub(ui, list, "还没有命令");
             return;
@@ -346,65 +276,33 @@ impl crate::app::App {
         let cap = (list.h / 74.) as usize;
         self.bars
             .list(ui, list, &mut log.full_scroll, commands.len(), cap);
-        for (i, c) in commands.iter().skip(log.full_scroll).take(cap).enumerate() {
-            let y = list.y + i as f32 * 74.;
-            let id = c.id;
-            let marker = log.markers.get(&id);
-            let accent = if marker.is_some_and(|(flag, _)| *flag == 2) {
-                ink(t, GOLD)
-            } else {
-                t.accent
+        for (i, &id) in commands.iter().skip(log.full_scroll).take(cap).enumerate() {
+            let Ok(pos) = log.rows.binary_search_by_key(&id, |r| r.id) else {
+                continue;
             };
-            let x = list.x;
-            ui.paint
-                .line(&[(x + 12., y), (x + 12., y + 74.)], 1.5, t.border);
-            ui.paint.circle(x + 12., y + 31., 5., accent);
-            if marker.is_none() {
-                ui.paint.circle(x + 12., y + 31., 3.2, t.background);
-            }
-            let block = R::new(x + 32., y + 1., list.w - 42., 65.);
-            if ui.clickable(
-                R::new(block.x, block.y, block.w - 102., block.h),
-                |p, h, _| {
-                    p.rounded(
-                        block,
-                        10.,
-                        if h || log.selected == Some(id) {
-                            t.soft
-                        } else {
-                            t.surface
-                        },
-                    );
-                    p.text(
-                        R::new(x + 48., y + 7., 125., 25.),
-                        &format!("{}   T{}", c.time(), c.lane),
-                        Text::new(13., t.muted),
-                    );
-                    p.text(
-                        R::new(x + 174., y + 7., block.w - 262., 25.),
-                        c.label(),
-                        Text::new(15., t.text).bold(),
-                    );
-                    if let Some((flag, note)) = marker {
-                        p.text(
-                            R::new(x + 48., y + 32., block.w - 144., 25.),
-                            &format!("{}    {note}", symbol(*flag)),
-                            Text::new(13., accent),
-                        );
-                    } else {
-                        let lines = log
-                            .rows
-                            .iter()
-                            .filter(|l| l.unit == id && !l.heading)
-                            .count();
-                        p.text(
-                            R::new(x + 48., y + 32., 270., 25.),
-                            &format!("{lines} 行"),
-                            Text::new(12., t.muted),
-                        );
-                    }
-                },
-            ) {
+            let c = &log.rows[pos];
+            let y = list.y + i as f32 * 74.;
+            let marker = log.markers.get(&id);
+            let (detail, accent) = if let Some((flag, note)) = marker {
+                (
+                    format!("{}    {note}", symbol(*flag)),
+                    Some(if *flag == 2 { ink(t, GOLD) } else { t.accent }),
+                )
+            } else {
+                // Unit ids are monotone even when the leading command has evicted rows.
+                let end = log.rows.partition_point(|r| r.unit <= id);
+                let lines = end - pos - usize::from(c.heading);
+                (format!("{lines} 行"), None)
+            };
+            let item = TimelineItem {
+                stamp: &format!("{}   T{}", c.time(), c.lane),
+                title: c.label(),
+                selected: log.selected == Some(id),
+                muted: false,
+            };
+            let (response, action) =
+                ui.timeline_card(R::new(list.x, y, list.w, 74.), item, &detail, accent, 102.);
+            if response.clicked {
                 log.expanded = false;
                 log.jump = Some(id);
                 log.reveal = true;
@@ -413,7 +311,7 @@ impl crate::app::App {
             }
             if btn(
                 ui,
-                R::new(block.right() - 96., y + 16., 80., 33.),
+                R::new(action.x + 6., y + 16., 80., 33.),
                 if marker.is_some() {
                     "编辑标记"
                 } else {
@@ -511,21 +409,6 @@ mod tests {
         assert_eq!(log.selected, Some(1));
     }
     #[test]
-    fn tooltip_is_pointer_scoped_and_click_suppresses_it() {
-        let mut hover = Hover::default();
-        let now = Instant::now();
-        let later = now + Duration::from_millis(500);
-        assert!(hover.update(Some(8), false, now).unwrap() > Duration::ZERO);
-        assert_eq!(hover.update(Some(8), false, later), Some(Duration::ZERO));
-        assert_eq!(hover.update(None, false, later), None);
-        assert!(hover.entry.is_none());
-        assert_eq!(hover.update(Some(8), true, later), None);
-        assert_eq!(
-            hover.update(Some(8), false, later + Duration::from_secs(1)),
-            None
-        );
-    }
-    #[test]
     fn click_expands_prior_to_seeking_and_filter_can_be_restored() {
         let mut log = Journal::default();
         log.command("first");
@@ -561,7 +444,7 @@ mod tests {
         let mut ui = Context::default();
         let mut pixels = Pixmap::new(240, 360).unwrap();
         let area = R::new(0., 0., 240., 360.);
-        let mut bars = crate::scrollbar::Scrollbars::default();
+        let mut bars = luma_ui::Scrollbars::default();
         let visible = log.results(false).unwrap().rows.clone();
         ui.render(&mut pixels, 1., |ui| {
             log.rail(ui, area, &mut bars, &visible);
@@ -584,7 +467,7 @@ mod tests {
             let (_, tip) = log.rail(ui, area, &mut bars, &expanded.rows);
             assert!(tip.is_none());
         });
-        assert!(log.hover.entry.is_none());
+        assert!(log.hover.target().is_none());
         assert_eq!(log.selected, Some(3));
     }
 }

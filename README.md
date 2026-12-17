@@ -124,6 +124,8 @@ cargo test --release --locked scroll_and_ingest -- --ignored --nocapture
 
 最后一条命令使用合成输出测量解析 5 万行的耗时，以及 1180 × 768 下滚动时的离屏绘制耗时。结果不含显示器刷新和归档写入。
 
+滚动条、配色盘、折叠标题、时间线、窗口边框和控件动画直接使用 Luma UI。可选的 `rich-text` 功能负责等宽字形、换行和高亮。LumaTerm 负责解析终端格式和日志类型，并为提示符补充私用区图标。构建使用 `Cargo.toml` 和 `Cargo.lock` 中固定的 Git 提交，无需单独下载组件库。
+
 测试包含跨重启的归档、分页和逐字节导出、时间线定位、本地 PTY、回环 Telnet、VT 重绘、配置导入、Luma UI 表单、命令联想、级别计数与暂停跟随。真实 SSH 测试默认跳过，只连接 127.0.0.1。使用临时 OpenSSH 服务、可写的本机临时目录和一次性密钥，设置 `TEST_PORT`、`TEST_USER`、`TEST_KEY` 后执行 `cargo test loopback_ssh -- --ignored`。
 
 Windows 构建会将多尺寸图标嵌入 EXE。macOS 上构建 release 后可用 `bash desktop/icons/bundle-macos.sh` 生成带图标的应用包。图标源文件和生成脚本在 [desktop/icons](desktop/icons/)。
