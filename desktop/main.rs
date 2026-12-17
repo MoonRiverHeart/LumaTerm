@@ -14,6 +14,7 @@ mod motion;
 mod perf;
 mod reading;
 mod recordings;
+mod resume;
 mod rich;
 mod session;
 mod switcher;
@@ -79,7 +80,15 @@ fn main() -> Result<()> {
     let mut app = App::load(events.create_proxy());
     let local = std::env::args().any(|s| s == "--local");
     app.startup(local);
-    if local {
+    if let Err(err) = app.restore_workspace() {
+        app.notice(format!("未能恢复上次会话 · {err}"));
+    }
+    if local
+        && app.tabs.get(app.active).is_none_or(|t| {
+            t.profile.protocol != config::Protocol::Local
+                || matches!(t.status, terminal::Status::Closed(_))
+        })
+    {
         app.local();
     }
     let mut desktop = Desktop {
@@ -92,6 +101,9 @@ fn main() -> Result<()> {
     };
     events.run_app(&mut desktop)?;
     desktop.app.flush();
+    if desktop.err.is_none() {
+        desktop.app.save_workspace()?;
+    }
     desktop.err.map_or(Ok(()), Err)
 }
 impl Desktop {
@@ -454,7 +466,9 @@ impl Desktop {
                 self.app.editor.mouse = [-1., -1.];
                 self.ui.event(Event::Leave);
             }
+            WindowEvent::Focused(true) => self.app.chrome.inactive = false,
             WindowEvent::Focused(false) => {
+                self.app.chrome.inactive = true;
                 if let Some(t) = self.app.tabs.get_mut(self.app.active) {
                     t.log.hover.clear();
                 }

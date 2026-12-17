@@ -139,7 +139,14 @@ fn pty((cols, rows): Size) -> PtySize {
 }
 fn local(size: Size, rx: &Receiver<Input>, sink: &Sink) -> Result<()> {
     let pair = native_pty_system().openpty(pty(size))?;
-    let mut cmd = if let Some(shell) = std::env::var_os("LUMATERM_SHELL") {
+    // The CI environment sets /bin/sh globally. Exercise native PowerShell
+    // on Windows without loading a user's interactive profile.
+    let shell = if cfg!(all(test, windows)) {
+        None
+    } else {
+        std::env::var_os("LUMATERM_SHELL")
+    };
+    let mut cmd = if let Some(shell) = shell {
         CommandBuilder::new(shell)
     } else {
         #[cfg(windows)]
@@ -148,6 +155,8 @@ fn local(size: Size, rx: &Receiver<Input>, sink: &Sink) -> Result<()> {
                 .any(|d| d.join("pwsh.exe").is_file());
             let mut c = CommandBuilder::new(if pwsh { "pwsh.exe" } else { "powershell.exe" });
             c.arg("-NoLogo");
+            #[cfg(test)]
+            c.arg("-NoProfile");
             c
         }
         #[cfg(not(windows))]
@@ -344,12 +353,8 @@ fn ssh(
     if sink.closed() {
         return Ok(());
     }
-    if let Err(e) = authenticate(&s, &p, &secret) {
-        if saved && let Ok(entry) = p.keyring() {
-            let _ = entry.delete_credential();
-        }
-        return Err(e);
-    }
+    // Transient failures on startup must not erase a saved credential.
+    authenticate(&s, &p, &secret)?;
     if p.remember
         && !saved
         && let Err(e) = p.keyring().and_then(|entry| entry.set_password(&secret))

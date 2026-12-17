@@ -11,6 +11,30 @@ impl App {
     pub fn view(&mut self, ui: &mut Ui) {
         crate::motion::begin(self.config.animations);
         ui.theme = palette(self.config.palette);
+        self.contents(ui);
+
+        // Paint inside the client area, after all overlays, without changing
+        // the resize handles or the number of columns in the terminal.
+        let t = ui.theme;
+        let edge = if self.chrome.inactive {
+            t.border
+        } else {
+            mix(t.border, t.accent, 0.42)
+        };
+        let b = ui.bounds();
+        let scale = ui.paint.scale();
+        let w = scale.round().max(1.) / scale;
+        for side in [
+            R::new(0., 0., b.w, w),
+            R::new(0., b.h - w, b.w, w),
+            R::new(0., w, w, b.h - 2. * w),
+            R::new(b.w - w, w, w, b.h - 2. * w),
+        ] {
+            fill(ui, side, 0., edge);
+        }
+    }
+
+    fn contents(&mut self, ui: &mut Ui) {
         let t = ui.theme;
         let b = ui.bounds();
         ui.clear(t.background);
@@ -727,6 +751,10 @@ impl App {
             }
             Confirm::Close(_) => ("关闭会话", "正在运行的命令和传输将中止。"),
             Confirm::Delete(_) => ("删除连接", "将移除连接和记住的密码，已打开的会话不受影响。"),
+            Confirm::Quit if self.config.restore_sessions => (
+                "退出应用",
+                "下次启动可恢复会话。要保留运行中的任务，请选择最小化。",
+            ),
             Confirm::Quit => ("退出应用", "最小化可保留会话。退出将中止正在运行的任务。"),
             Confirm::Clear => ("清空记录", "此操作无法撤销。已固定的历史命令会保留。"),
             Confirm::Forget => ("清除密码", "从系统钥匙串移除记住的密码。"),

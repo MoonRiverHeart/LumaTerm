@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 use winit::event_loop::EventLoopProxy;
+mod prompt;
 
 // GNU ls in a C locale prints e.g. 考试 as $'\350\200\203\350\257\225'.
 // Detect an octal-escaped three-byte UTF-8 character only in shell quoting.
@@ -48,15 +49,6 @@ pub fn level(text: &str) -> usize {
     }
     0
 }
-fn echoed_command(s: &str) -> Option<&str> {
-    let split = s.char_indices().find(|(i, ch)| {
-        matches!(ch, '$' | '#' | '%' | '❯' | '>' | '➜') && s[*i + ch.len_utf8()..].starts_with(' ')
-    })?;
-    let (i, c) = split;
-    let candidate = s[i + c.len_utf8()..].trim();
-    (!candidate.is_empty()).then_some(candidate)
-}
-
 /// A non-default run in the final VT row, indexed by UTF-8 byte offsets.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Span {
@@ -130,7 +122,7 @@ pub struct Journal {
     pub full_scroll: usize,
     pub markers: std::collections::BTreeMap<u64, (usize, String)>,
     pub lane: u32,
-    contexts: std::collections::HashMap<u32, (u64, bool, bool)>,
+    contexts: std::collections::HashMap<u32, (u64, bool)>,
     pub truncated: bool,
     syntax: std::collections::HashMap<u32, crate::rich::Context>,
     pub peek: Option<u64>,
@@ -152,7 +144,6 @@ pub struct Journal {
     clock: Option<(i64, Arc<str>)>,
     next: u64,
     awaiting_echo: bool,
-    raw_enter: bool,
 }
 impl Journal {
     fn push(&mut self, text: String, spans: Vec<Span>, heading: bool) {
@@ -252,18 +243,20 @@ impl Journal {
             return;
         }
         self.contexts
-            .insert(self.lane, (self.unit, self.awaiting_echo, self.raw_enter));
-        (self.unit, self.awaiting_echo, self.raw_enter) =
-            self.contexts.remove(&lane).unwrap_or_default();
+            .insert(self.lane, (self.unit, self.awaiting_echo));
+        (self.unit, self.awaiting_echo) = self.contexts.remove(&lane).unwrap_or_default();
         self.lane = lane;
     }
     pub fn contains(&self, id: u64) -> bool {
         self.rows.binary_search_by_key(&id, |row| row.id).is_ok()
     }
     pub fn command(&mut self, cmd: &str) {
-        self.push(cmd.into(), Vec::new(), true);
+        self.direct_command(cmd.into());
         self.awaiting_echo = true;
-        self.raw_enter = false;
+    }
+    fn direct_command(&mut self, command: String) {
+        self.awaiting_echo = false;
+        self.push(command, Vec::new(), true);
         self.selected = None;
         if self.read.paused.is_none() {
             self.follow();
@@ -279,17 +272,8 @@ impl Journal {
             && let Ok(index) = self.rows.binary_search_by_key(&self.unit, |r| r.id)
             && let Some(prev) = self.rows.get(index)
             && prev.heading
-            && text.trim_end().ends_with(prev.text.trim_end())
+            && prompt::is_echo(&text, &prev.text)
         {
-            return;
-        }
-        // Group direct input only from the terminal's *visible* prompt echo.
-        // No keystrokes or no-echo password answers are buffered for history.
-        if std::mem::take(&mut self.raw_enter)
-            && let Some(command) = echoed_command(&text)
-        {
-            self.push(command.into(), Vec::new(), true);
-            self.selected = None;
             return;
         }
         self.push(text, spans, false);
@@ -335,6 +319,7 @@ pub struct ShellEvents {
     pub reply: Vec<u8>,
     pub exit: Option<i32>,
     discarded: usize,
+    command_start: Option<(usize, u16)>,
 }
 impl vt100::Callbacks for ShellEvents {
     fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate: bool) {
@@ -361,7 +346,20 @@ impl vt100::Callbacks for ShellEvents {
             _ => {}
         }
     }
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if let [b"133" | b"633", marker, ..] = params {
+            match *marker {
+                b"B" if !screen.alternate_screen() => {
+                    let (row, col) = screen.cursor_position();
+                    self.command_start = Some((
+                        self.discarded + screen.scrollback_len() + usize::from(row),
+                        col,
+                    ));
+                }
+                b"A" | b"C" | b"D" => self.command_start = None,
+                _ => {}
+            }
+        }
         if let [b"133" | b"633", b"D", status, ..] = params {
             self.exit = std::str::from_utf8(status)
                 .ok()
@@ -407,6 +405,7 @@ pub struct Terminal {
     pub draft_cursor: Option<(usize, bool)>,
     pub profile: Profile,
     pub status: Status,
+    pub allow_snapshot: bool,
     pub parser: vt100::Parser<ShellEvents>,
     pub files: Browser,
     pub draft: String,
@@ -418,6 +417,7 @@ pub struct Terminal {
     pub running: Option<(String, Instant)>,
     link: Option<Link>,
     decoder: Option<Decoder>,
+    direct: prompt::Direct,
     // Absolute row numbers include the rows which already left scrollback.
     line_start: usize,
     blanks: std::ops::Range<usize>,
@@ -435,6 +435,10 @@ impl Terminal {
     }
 
     fn cursor_line(&mut self) -> (usize, String, Vec<Span>) {
+        self.cursor_line_until(self.size.0)
+    }
+
+    fn cursor_line_until(&mut self, end_col: u16) -> (usize, String, Vec<Span>) {
         let top = self.viewport_top();
         let cols = self.size.0;
         let end = self.cursor_row();
@@ -483,7 +487,12 @@ impl Terminal {
                 screen.set_scrollback(top - absolute);
             }
             let r = absolute.saturating_sub(top) as u16;
-            for c in 0..cols {
+            let limit = if absolute == end {
+                cols.min(end_col)
+            } else {
+                cols
+            };
+            for c in 0..limit {
                 if let Some(cell) = screen.cell(r, c) {
                     if cell.is_wide_continuation() {
                         continue;
@@ -521,6 +530,7 @@ impl Terminal {
     fn newline(&mut self, log: &mut Journal) {
         let before = self.cursor_row();
         let (start, text, spans) = self.cursor_line();
+        self.finish_moved_prompt(log, start);
         self.parser.process(b"\n");
         let after = self.cursor_row();
         // An LF in e.g. an OSC payload isn't a line feed on the screen.
@@ -528,6 +538,9 @@ impl Terminal {
             return;
         }
         self.line_start = after;
+        if self.direct.newline(log, start, &text) {
+            return;
+        }
         if text.is_empty() {
             // A terminal can move back up and paint over an empty row.
             // Hold at most one screen of pending blanks, even across reads.
@@ -585,6 +598,7 @@ impl Terminal {
             draft_cursor: None,
             profile,
             status: Status::Connecting,
+            allow_snapshot: true,
             parser: vt100::Parser::new_with_callbacks(
                 nz(26),
                 nz(96),
@@ -601,6 +615,7 @@ impl Terminal {
             running: None,
             link: None,
             decoder,
+            direct: prompt::Direct::default(),
             line_start: 0,
             blanks: 0..0,
             selection: None,
@@ -652,11 +667,10 @@ impl Terminal {
 }
 impl Tab {
     pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
-        if data == b"\r" && !self.parser.screen().alternate_screen() {
-            self.current.flush_blanks(&mut self.log, usize::MAX);
-            self.log.raw_enter = true;
-        }
-        self.write(data)
+        let action = prompt::Action::from_bytes(&data);
+        self.write(data)?;
+        self.current.observe(action, &mut self.log);
+        Ok(())
     }
     pub fn execute(&mut self, cmd: &str) -> Result<Entry> {
         ensure!(
@@ -667,6 +681,8 @@ impl Tab {
             .write(self.current.encode(&format!("{cmd}\r")))?;
         let time = Local::now().format("%m-%d %H:%M:%S").to_string();
         self.current.flush_blanks(&mut self.log, usize::MAX);
+        self.current.direct = prompt::Direct::default();
+        self.current.parser.callbacks_mut().command_start = None;
         self.log.command(cmd);
         self.running = Some((time.clone(), Instant::now()));
         self.draft.clear();
@@ -746,6 +762,7 @@ impl Terminal {
                 self.parser.process(part);
             }
         }
+        self.finish_repaint(log);
         if !self.parser.screen().alternate_screen()
             && (log.recording.is_some() || !self.blanks.is_empty())
         {
@@ -818,12 +835,16 @@ impl Terminal {
                     }
                 }
                 Ok(Event::Closed(msg)) => {
+                    log.enter(self.lane);
+                    self.direct.finish(log);
                     self.flush_blanks(log, usize::MAX);
                     self.status = Status::Closed(msg);
                     self.link = None;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(_) => {
+                    log.enter(self.lane);
+                    self.direct.finish(log);
                     self.flush_blanks(log, usize::MAX);
                     self.status = Status::Closed("连接进程已退出".into());
                     self.link = None;
@@ -991,19 +1012,16 @@ mod tests {
         assert!(log.group_text(8).is_err());
     }
     #[test]
-    fn direct_commands_use_visible_echo_and_never_hide_next_line() {
-        let mut j = Journal {
-            raw_enter: true,
-            ..Journal::default()
-        };
-        j.record("dev@host:~$ cat report".into());
-        assert!(j.rows[0].heading);
+    fn command_bar_only_suppresses_the_matching_echo() {
+        let mut j = Journal::default();
         j.command("echo hello");
         j.record("shell$ echo hello".into());
         j.record("echo hello".into());
         assert_eq!(j.group_text(1024).unwrap(), "echo hello");
-        j.raw_enter = true;
-        j.record("Password:".into());
-        assert!(!j.rows.back().unwrap().heading);
+        j.command("hello");
+        j.record("output hello".into());
+        assert_eq!(j.group_text(1024).unwrap(), "output hello");
     }
 }
+
+mod restore;

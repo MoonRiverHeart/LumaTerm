@@ -46,6 +46,8 @@ pub struct App {
     pub sidebar_capacity: usize,
     pub reveal_tab: bool,
     pub mono: crate::mono::Mono,
+    pub keywords: crate::rich::Keywords,
+    pub keyword_style: usize,
     pub config: Config,
     pub path: Option<PathBuf>,
     pub wake: Option<EventLoopProxy<()>>,
@@ -88,10 +90,13 @@ impl App {
                     crate::archive::Archive::open(
                         p.with_file_name("sessions.sqlite3"),
                         wake.clone(),
+                        &config.connections,
                     )
                 })
                 .unwrap_or_default(),
             mono: Default::default(),
+            keywords: crate::rich::Keywords::new(&config.log_keywords),
+            keyword_style: 0,
             key_port: config.default_port.to_string(),
             config,
             path,
@@ -281,10 +286,11 @@ impl App {
     }
     pub fn open(&mut self, p: Profile, secret: Secret, replace: Option<usize>) {
         self.remember_draft();
+        // An edited connection must not inherit another endpoint's lanes,
+        // recording or one-shot checkpoint.
+        let replace = replace.filter(|&i| self.tabs[i].profile == p);
         let mut tab = Tab::with_history(p, self.config.long_scrollback);
-        if let Some(i) = replace
-            && self.tabs[i].profile.name == tab.profile.name
-        {
+        if let Some(i) = replace {
             tab.title = self.tabs[i].title.clone();
         } else {
             let mut ordinal = 1;
@@ -298,9 +304,16 @@ impl App {
             .fingerprints
             .get(&tab.profile.endpoint())
             .cloned();
+        if let Some(i) = replace {
+            let prev = &self.tabs[i].current;
+            if matches!(prev.status, Status::Closed(_)) {
+                tab.current
+                    .restore_screen(prev.size, 0, &prev.capture(), true);
+            }
+        }
         tab.start(secret, fp, self.wake.clone());
         if replace.is_none() && self.config.record_output {
-            tab.log.recording = self.archive.record(&tab.title, tab.profile.protocol);
+            tab.log.recording = self.archive.record_profile(&tab.title, &tab.profile);
         }
         if let Some(i) = replace {
             let previous = &mut self.tabs[i];
@@ -421,8 +434,13 @@ impl App {
                     // Output recording is a local privacy choice; importing an
                     // unrelated workspace must not silently turn it on or off.
                     next.record_output = self.config.record_output;
+                    next.restore_sessions = self.config.restore_sessions;
+                    // Imported endpoints must never opt into a future connection.
+                    next.reconnect_remote = false;
                     next.wallpaper = self.config.wallpaper.clone();
+                    self.keywords = crate::rich::Keywords::new(&next.log_keywords);
                     self.config = next;
+                    self.keyword_style = 0;
                     self.key_port = self.config.default_port.to_string();
                     self.page(Page::Home);
                     self.notice("已导入个人配置");
@@ -521,12 +539,13 @@ impl App {
             let tab = &mut self.tabs[self.active];
             ensure!(!s.contains(['\x1b', '\0']), "已拦截包含控制序列的粘贴");
             if tab.parser.screen().bracketed_paste() {
-                tab.current
-                    .write(tab.current.encode(&format!("\x1b[200~{s}\x1b[201~")))?;
+                tab.interact(tab.current.encode(&format!("\x1b[200~{s}\x1b[201~")))?;
             } else {
                 ensure!(!s.contains(['\r', '\n']), "当前终端不支持安全的多行粘贴");
-                tab.current.write(tab.current.encode(&s))?;
+                tab.interact(tab.current.encode(&s))?;
             }
+        } else if self.editor.focus == "log_keywords" {
+            self.key(&s.replace(['\r', '\n', '\t'], ","))?;
         } else {
             self.key(&s.replace(['\r', '\n', '\t'], " "))?;
         }
@@ -642,10 +661,10 @@ impl App {
             } else if self.page == Page::Recordings && self.archive.detail.is_some() {
                 self.archive.detail = None;
             } else if self.page == Page::Recordings
-                && self.archive.query.session.is_some()
+                && (self.archive.query.session.is_some() || self.archive.query.bucket.is_some())
                 && self.editor.focus.is_empty()
             {
-                self.archive.list();
+                self.archive.up();
             } else if self.show_template {
                 self.show_template = false;
             } else if self.detail.is_some() {
@@ -737,6 +756,7 @@ impl App {
             "cmd" => &mut self.template.command,
             "category" => &mut self.template.group,
             "default_port" => &mut self.key_port,
+            "log_keywords" => &mut self.config.log_keywords[self.keyword_style],
             "pin" => {
                 self.history_scroll = 0;
                 &mut self.history_query
@@ -761,7 +781,13 @@ impl App {
         };
         self.editor.edit(target, key);
         if self.page == Page::Settings {
-            self.config.default_port = self.key_port.parse().unwrap_or(22);
+            match id {
+                "default_port" => self.config.default_port = self.key_port.parse().unwrap_or(22),
+                "log_keywords" => {
+                    self.keywords = crate::rich::Keywords::new(&self.config.log_keywords)
+                }
+                _ => return Ok(()),
+            }
             self.save();
         }
         Ok(())
@@ -778,6 +804,27 @@ fn forget(p: &Profile) -> Result<()> {
 mod tests {
     use super::*;
     use luma_ui::{Context, Event, Pixmap};
+    #[test]
+    fn frame_covers_every_edge_at_fractional_scale_and_changes_on_blur() {
+        let mut app = App::new(Config::default(), None, None);
+        let mut ui = Context::default();
+        for scale in [1., 1.25, 2.] {
+            let width = (920. * scale) as u32;
+            let height = (690. * scale) as u32;
+            let mut image = Pixmap::new(width, height).unwrap();
+            app.chrome.inactive = false;
+            ui.render(&mut image, scale, |ui| app.view(ui));
+            let edge = image.pixel(0, 10).unwrap();
+            assert_ne!(image.pixel(6, 10), Some(edge));
+            for (x, y) in [(width - 1, 50), (100, 0), (50, height - 1)] {
+                assert_eq!(image.pixel(x, y), Some(edge));
+            }
+            app.chrome.inactive = true;
+            ui.render(&mut image, scale, |ui| app.view(ui));
+            assert_ne!(image.pixel(0, 10), Some(edge));
+        }
+    }
+
     #[test]
     fn navigation_and_ime_on_native_form() {
         let mut app = App::new(Config::default(), None, None);

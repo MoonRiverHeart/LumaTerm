@@ -30,6 +30,7 @@ pub struct Chrome {
     pub secret: Option<Secret>,
     pub marker: Option<(u64, usize, String)>,
     pub zoomed: bool,
+    pub inactive: bool,
     pub inspect: Option<(String, crate::rich::Kind, usize, Vec<crate::terminal::Span>)>,
     pub levels: bool,
 }
@@ -306,10 +307,10 @@ impl App {
                 if tab.mode!=Mode::Files{steps.push((R::new(x+11.,b.h-62.,w-22.,52.),"命令栏","Ctrl + Shift + K 聚焦，↑ ↓ 选择历史，Tab 补全，Enter 执行，Esc 返回。行首空格只跳过历史，回显仍会归档。"));}
             }
             Page::Recordings=>{
-                steps.push((R::new(x+14.,top+12.,w-28.,148.),"归档筛选","打开筛选，输入日期或时分，按 Enter 查询。可以多选级别或用 .* 正则，点击命令回看。"));
+                steps.push((R::new(x+14.,top+12.,w-28.,148.),"归档筛选","点击分组展开或收起，选择连接查看历次会话。可按名称、时间或正则查询，打开会话后可筛选日志级别。"));
                 steps.push((main,"保存与清理","点右上角更多，导出筛选结果或选择外部应用打开。外部打开会生成明文副本。清理会跳过本窗口正在记录的会话。"));
             }
-            Page::Settings=>steps.push((main,"偏好设置","更换主题、背景和动画。回滚行数对新终端生效，完整记录在终端归档里。")),
+            Page::Settings=>steps.push((main,"偏好设置","选择日志标记样式后输入关键词，用逗号分隔。四组词同时生效，预览随输入更新。回滚行数对新终端生效。")),
             Page::Home=>{steps.push((R::new(x+16.,top+16.,w-32.,161.),"打开连接","点击 SSH、Telnet 或本地终端。Ctrl + Shift + N 新建连接，Ctrl + Shift + T 打开本地终端。"));steps.push((R::new(x+16.,top+187.,w-32.,b.h-top-200.),"管理主机","按名称、分组、主机查找已保存的连接。收藏可将常用连接置顶。"));}
             Page::Form=>steps.push((main,"连接设置","填写主机和端口。SSH 首次连接需要核对指纹，记住的密码使用系统钥匙串。Telnet 只建议在可信网络使用。")),
             _=>steps.push((main,"命令管理","在快捷命令、历史和暂存区之间切换。可以将命令填入当前会话，检查后再执行。"))

@@ -6,6 +6,10 @@ use crate::{
 };
 use luma_ui::{Text, Ui, mix};
 
+fn group_name(name: &str) -> &str {
+    if name.is_empty() { "未分组" } else { name }
+}
+
 impl App {
     pub fn open_tab_archive(&mut self, headings: bool) {
         let tab = &self.tabs[self.active];
@@ -21,8 +25,13 @@ impl App {
     pub fn recording_toggle(&mut self) {
         self.config.record_output ^= true;
         for tab in &mut self.tabs {
+            // The current scrollback can include text from a private interval.
+            // Only fresh terminals are safe to snapshot after toggling.
+            for term in tab.others.iter_mut().chain([&mut tab.current]) {
+                term.allow_snapshot = false;
+            }
             tab.log.recording = if self.config.record_output {
-                self.archive.record(&tab.title, tab.profile.protocol)
+                self.archive.record_profile(&tab.title, &tab.profile)
             } else {
                 None
             };
@@ -30,16 +39,21 @@ impl App {
         self.save();
     }
     pub fn recordings(&mut self, ui: &mut Ui, r: R) {
-        let t = ui.theme;
+        let single = self.archive.query.session.is_some();
+        let catalog = !single && self.archive.query.bucket.is_none();
+        let t = if single {
+            log_theme(ui.theme)
+        } else {
+            ui.theme
+        };
         let x = r.x;
         let y = r.y;
         let end = r.right();
-        let single = self.archive.query.session.is_some();
         let mut bar = y + 53.;
         if single {
-            if btn(ui, R::new(x, y, 76., 36.), "‹  归档") {
+            if btn(ui, R::new(x, y, 76., 36.), "‹  返回") {
                 self.editor.focus("");
-                self.archive.list();
+                self.archive.up();
                 return;
             }
             bold(
@@ -79,6 +93,37 @@ impl App {
                 }
                 bar += 45.;
             }
+        } else if let Some(bucket) = &self.archive.query.bucket {
+            if btn(ui, R::new(x, y, 76., 36.), "‹  归档") {
+                self.editor.focus("");
+                self.archive.up();
+                return;
+            }
+            let name = group_name(&bucket.group);
+            let group_width =
+                (ui.paint.measure(name, Text::new(14., t.muted)) + 6.).min(r.w * 0.28);
+            text(ui, R::new(x + 94., y, group_width, 36.), name, 14., t.muted);
+            icon(
+                &mut ui.paint,
+                "arrow",
+                x + 100. + group_width,
+                y + 18.,
+                t.muted,
+            );
+            bold(
+                ui,
+                R::new(x + 116. + group_width, y, r.w - 205. - group_width, 36.),
+                &bucket.name,
+                18.,
+                t.text,
+            );
+            badge(
+                &mut ui.paint,
+                R::new(end - 74., y + 7., 74., 22.),
+                &bucket.protocol,
+                t.accent,
+                t.background,
+            );
         } else {
             title(ui, R::new(x, y, 120., 36.), "终端归档");
             let size = self.archive.usage();
@@ -111,7 +156,11 @@ impl App {
             bar += 29.;
         }
         let a = &mut self.archive;
-        let mut highlights = Highlights::default();
+        let mut highlights = if self.config.plain_text {
+            Highlights::default()
+        } else {
+            Highlights::new(&self.keywords)
+        };
         if let Some(idx) = a.detail
             && let Some(item) = a.rows.get(idx)
         {
@@ -125,7 +174,7 @@ impl App {
                 return;
             }
             let kind = if self.config.plain_text {
-                crate::rich::Kind::Plain
+                crate::rich::Kind::Raw
             } else {
                 item.kind
             };
@@ -171,13 +220,15 @@ impl App {
             &a.search,
             if single {
                 "搜索全文或标记"
+            } else if catalog {
+                "搜索分组、名称或协议"
             } else {
-                "搜索会话"
+                "搜索会话或开始时间"
             },
         );
         let mut apply = primary(ui, R::new(end - 74., bar, 74., 35.), "查询");
         if ghost(ui, R::new(end - 146., bar, 66., 35.), "最新") {
-            a.show(a.query.session, a.title.clone(), false);
+            a.latest();
             return;
         }
         let active = a.query.regex || a.query.levels != 0 || !a.from.is_empty() || !a.to.is_empty();
@@ -256,8 +307,12 @@ impl App {
             a.query.start = None;
             a.reload();
         }
+        if catalog {
+            self.archive_groups(ui, R::new(x, top, r.w, r.bottom() - top));
+            return;
+        }
         let list = R::new(x, top, r.w, r.bottom() - top - 47.);
-        let h = if single { 32. } else { 58. };
+        let h = if single { 32. } else { 51. };
         let cap = (list.h / h) as usize;
         let anchor = a.layout.parts.get(a.scroll).copied();
         let columns = ((list.w - 205.) / cell_width(14.)).floor() as usize;
@@ -330,7 +385,7 @@ impl App {
                         p.text(
                             R::new(x + 122., row.y, 68., row.h),
                             &item.tag,
-                            Text::new(11., color),
+                            Text::new(12., color).bold(),
                         );
                     }
                     let area = R::new(x + 186., row.y, row.w - 196., row.h);
@@ -338,7 +393,7 @@ impl App {
                         p,
                         R::new(area.x, area.y, area.w, h),
                         item.title.len(),
-                        mix(t.background, t.accent, 0.48),
+                        mix(t.background, t.accent, 0.65),
                     );
                     let mut render = Render {
                         mono: &mut self.mono,
@@ -351,39 +406,43 @@ impl App {
                         render.draw_command(p, area, &item.title, part.range());
                     } else {
                         let kind = if self.config.plain_text {
-                            Kind::Plain
+                            Kind::Raw
                         } else {
                             item.kind
                         };
                         render.draw_range(p, area, &item.title, kind, part.range(), &item.spans);
                     }
                 } else {
-                    icon(p, "terminal", x + 19., row.cy(), t.muted);
+                    icon(p, "history", x + 20., row.cy(), t.accent);
                     matched_text(
                         &mut self.mono,
                         p,
-                        R::new(x + 48., row.y, row.w - 358., row.h),
-                        &item.title,
+                        R::new(x + 44., row.y, 193., row.h),
+                        &item.time,
                         Text::new(15., t.text).bold(),
                         search.as_ref(),
                         t,
                     );
-                    p.text(
-                        R::new(row.right() - 315., row.y, 128., row.h),
-                        &item.tag,
-                        Text::new(13., t.muted),
+                    matched_text(
+                        &mut self.mono,
+                        p,
+                        R::new(x + 246., row.y, row.w - 450., row.h),
+                        &item.title,
+                        Text::new(14., t.muted),
+                        search.as_ref(),
+                        t,
                     );
                     p.text(
-                        R::new(row.right() - 183., row.y, 164., row.h),
-                        &item.time,
-                        Text::new(13., t.muted),
+                        R::new(row.right() - 196., row.y, 156., row.h),
+                        &item.tag,
+                        Text::new(13., t.muted).right(),
                     );
                     icon(p, "arrow", row.right() - 10., row.cy(), t.muted);
                 }
             }) {
                 self.editor.focus("");
                 if !single {
-                    a.show(Some(item.id), item.title.clone(), false);
+                    a.open_session(item.id, format!("{}  ·  {}", item.title, item.time));
                 } else if item.heading && a.query.start != Some(item.id) {
                     a.query.start = Some(item.id);
                     a.query.headings = false;
@@ -433,5 +492,179 @@ impl App {
         {
             a.advance();
         }
+    }
+}
+
+impl App {
+    // The query contains one summary per connection regardless of the
+    // number of saved sessions. No output rows are loaded in this view.
+    fn archive_groups(&mut self, ui: &mut Ui, area: R) {
+        let t = ui.theme;
+        let archive = &mut self.archive;
+        let rows = &archive.rows;
+        if rows.is_empty() {
+            let empty = if archive.busy {
+                "正在加载…"
+            } else if archive.pattern.is_some()
+                || !archive.query.from.is_empty()
+                || !archive.query.to.is_empty()
+            {
+                "没有匹配的会话"
+            } else {
+                "暂无归档"
+            };
+            ui.paint.text(area, empty, Text::new(14., t.muted).center());
+            return;
+        }
+        let height = 46.;
+        let list = R::new(area.x, area.y, area.w, area.h - 34.);
+        let cap = (list.h / height) as usize;
+        let mut total = 0;
+        let mut sessions = 0;
+        let mut groups = Vec::new();
+        let mut start = 0;
+        while start < rows.len() {
+            let Some(summary) = rows[start].summary.as_deref() else {
+                return;
+            };
+            let group = &summary.bucket.group;
+            let mut end = start;
+            let mut count = 0;
+            while let Some(s) = rows.get(end).and_then(|item| item.summary.as_deref())
+                && s.bucket.group == *group
+            {
+                count += s.sessions;
+                end += 1;
+            }
+            let closed = archive.collapsed.contains(group);
+            groups.push((group, start..end, count, closed, total));
+            sessions += count;
+            total += if closed { 1 } else { 1 + end - start };
+            start = end;
+        }
+        scroll(ui, list, &mut archive.scroll, total, cap, self.editor.mouse);
+        let top = archive.scroll;
+        let bottom = top + cap;
+        let cell = |slot: usize| {
+            R::new(
+                list.x,
+                list.y + (slot - top) as f32 * height,
+                list.w - 9.,
+                height,
+            )
+        };
+        for (group, range, count, closed, pos) in groups {
+            if pos >= bottom {
+                break;
+            }
+            if pos >= top {
+                let r = cell(pos).inset(1.);
+                if ui.clickable(r, |p, h, _| {
+                    p.rounded(r, 7., if h { t.soft } else { t.surface });
+                    let (x, y) = (r.x + 19., r.cy());
+                    if closed {
+                        icon(p, "arrow", x, y, t.accent);
+                    } else {
+                        p.line(
+                            &[(x - 4., y - 2.), (x, y + 2.), (x + 4., y - 2.)],
+                            1.65,
+                            t.accent,
+                        );
+                    }
+                    icon(p, "folder", x + 25., y, t.accent);
+                    matched_text(
+                        &mut self.mono,
+                        p,
+                        R::new(r.x + 64., r.y, r.w - 310., r.h),
+                        group_name(group),
+                        Text::new(15., t.text).bold(),
+                        archive.pattern.as_ref(),
+                        t,
+                    );
+                    p.text(
+                        R::new(r.right() - 239., r.y, 222., r.h),
+                        &format!("{} 个连接   ·   {count} 次会话", range.len()),
+                        Text::new(13., t.muted).right(),
+                    );
+                }) {
+                    if !archive.collapsed.remove(group) {
+                        archive.collapsed.insert(group.clone());
+                    }
+                    self.editor.focus("");
+                    ui.request_redraw();
+                    return;
+                }
+            }
+            if closed {
+                continue;
+            }
+            let shown = range.skip(top.saturating_sub(pos + 1));
+            for (slot, i) in ((pos + 1).max(top)..bottom).zip(shown) {
+                let item = &rows[i];
+                let Some(s) = item.summary.as_deref() else {
+                    continue;
+                };
+                let r = cell(slot);
+                if ui.clickable(r, |p, h, _| {
+                    if h {
+                        p.rounded(r.inset(1.), 7., t.soft);
+                    }
+                    let (symbol, color) = match s.bucket.protocol.as_str() {
+                        "SSH" => ("host", t.accent),
+                        "Telnet" => ("network", ink(t, GOLD)),
+                        _ => ("terminal", ink(t, 0x9bb8ac)),
+                    };
+                    icon(p, symbol, r.x + 45., r.cy(), color);
+                    let anchor = r.right() - 425.;
+                    matched_text(
+                        &mut self.mono,
+                        p,
+                        R::new(r.x + 66., r.y, anchor - r.x - 78., r.h),
+                        &item.title,
+                        Text::new(14.5, t.text).bold(),
+                        archive.pattern.as_ref(),
+                        t,
+                    );
+                    badge(
+                        p,
+                        R::new(anchor, r.cy() - 10., 62., 20.),
+                        &s.bucket.protocol,
+                        color,
+                        t.background,
+                    );
+                    p.text(
+                        R::new(anchor + 69., r.y, 74., r.h),
+                        &format!("{} 次", s.sessions),
+                        Text::new(13., t.text).right(),
+                    );
+                    p.text(
+                        R::new(anchor + 148., r.y, 90., r.h),
+                        &format!("{} 行", s.lines),
+                        Text::new(13., t.muted).right(),
+                    );
+                    p.text(
+                        R::new(r.right() - 182., r.y, 154., r.h),
+                        &item.time,
+                        Text::new(13., t.muted).right(),
+                    );
+                    icon(
+                        p,
+                        "arrow",
+                        r.right() - 12.,
+                        r.cy(),
+                        if h { t.accent } else { t.muted },
+                    );
+                }) {
+                    self.editor.focus("");
+                    archive.open_bucket(s.bucket.clone());
+                    return;
+                }
+            }
+        }
+        sub(
+            ui,
+            R::new(area.x, area.bottom() - 30., area.w, 30.),
+            &format!("{} 个连接    ·    {sessions} 次会话", rows.len()),
+        );
     }
 }

@@ -164,8 +164,11 @@ pub struct Config {
     pub wallpaper: Option<PathBuf>,
     pub history_enabled: bool,
     pub record_output: bool,
+    pub restore_sessions: bool,
+    pub reconnect_remote: bool,
     pub animations: bool,
     pub plain_text: bool,
+    pub log_keywords: [String; 4],
     pub filter_only_matching: bool,
     pub fingerprints: BTreeMap<String, String>,
     pub default_port: u16,
@@ -187,8 +190,11 @@ impl Default for Config {
             wallpaper: None,
             history_enabled: true,
             record_output: true,
+            restore_sessions: true,
+            reconnect_remote: false,
             animations: true,
             plain_text: false,
+            log_keywords: Default::default(),
             filter_only_matching: false,
             fingerprints: BTreeMap::new(),
             default_port: 22,
@@ -206,6 +212,10 @@ impl Config {
         }
         self.history.truncate(2000);
         self.staging.truncate(100);
+        for group in &mut self.log_keywords {
+            group.truncate(group.floor_char_boundary(16384));
+            *group = group.replace(['\r', '\n'], ",");
+        }
         for p in &mut self.connections {
             p.normalize()?;
         }
@@ -231,7 +241,13 @@ impl Config {
             "无法识别个人配置"
         );
         // Process credentials, executable paths and trust decisions are local only.
-        for key in ["fingerprints", "wallpaper", "guided"] {
+        for key in [
+            "fingerprints",
+            "wallpaper",
+            "guided",
+            "reconnectRemote",
+            "restoreSessions",
+        ] {
             obj.as_object_mut().unwrap().remove(key);
         }
         let mut next = Self::default();
@@ -282,7 +298,13 @@ impl Config {
         let mut tmp = NamedTempFile::new_in(dir)?;
         let mut value = serde_json::to_value(self)?;
         if export {
-            for key in ["fingerprints", "wallpaper", "guided"] {
+            for key in [
+                "fingerprints",
+                "wallpaper",
+                "guided",
+                "reconnectRemote",
+                "restoreSessions",
+            ] {
                 value.as_object_mut().unwrap().remove(key);
             }
             for p in value["connections"].as_array_mut().unwrap() {

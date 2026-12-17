@@ -1,12 +1,16 @@
 // The live VT grid is bounded; persistence never depends on its scrollback.
 // A single writer batches each frame. Independent SQLite readers use WAL
 // snapshots so a full-text scan or export cannot hold up the writer.
+mod catalog;
+mod resume;
 use crate::{
-    config::Protocol,
+    config::Profile,
     terminal::{Line, Span},
 };
 use anyhow::{Context, Result};
+pub use catalog::{Bucket, Summary};
 use chrono::Local;
+pub use resume::Resumed;
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs::{self, OpenOptions},
@@ -27,6 +31,7 @@ pub type Id = i64;
 #[derive(Clone, Default)]
 pub struct Query {
     pub session: Option<Id>,
+    pub bucket: Option<Bucket>,
     pub text: String,
     pub levels: usize,
     pub regex: bool,
@@ -42,6 +47,7 @@ pub struct Item {
     pub title: String,
     pub spans: Vec<Span>,
     pub tag: String,
+    pub summary: Option<Box<Summary>>,
     pub heading: bool,
     pub kind: crate::rich::Kind,
 }
@@ -53,13 +59,14 @@ pub struct Batch {
     tail_spans: Vec<Span>,
 }
 enum Action {
-    Add(Id, String, String, String),
+    Add(Id, String, Bucket, String),
     Write(Id, Batch),
     Read(u64, Query),
     Export(Id, PathBuf, Destination, Option<Query>),
     Mark(Id, u64, usize, String),
     Clean(Vec<Id>, bool),
     Remove(Id),
+    Snapshot(resume::Job),
     Stop,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +86,7 @@ enum Response {
 pub struct Recording {
     pub id: Id,
     sender: SyncSender<Action>,
+    endpoint: [u8; 32],
     pub batch: Batch,
     tails: std::collections::BTreeMap<u32, (String, Vec<Span>)>,
 }
@@ -124,8 +132,21 @@ impl Drop for Recording {
     }
 }
 
+// Keep navigation state only. Returning to a parent re-reads its current
+// page, including sessions recorded or deleted while a detail was open.
+struct Parent {
+    query: Query,
+    title: String,
+    trail: Vec<Id>,
+    scroll: usize,
+    expanded: bool,
+}
+
 #[derive(Default)]
 pub struct Archive {
+    pub collapsed: std::collections::HashSet<String>,
+    parents: Vec<Parent>,
+    resume_scroll: Option<usize>,
     pub query: Query,
     pub rows: Vec<Item>,
     pub layout: crate::wrapping::Layout,
@@ -161,7 +182,7 @@ impl Drop for Worker {
         }
     }
 }
-fn init(path: &Path) -> Result<Connection> {
+fn init(path: &Path, profiles: &[Profile]) -> Result<Connection> {
     let dir = path.parent().context("无法定位归档目录")?;
     fs::create_dir_all(dir)?;
     let mut open = OpenOptions::new();
@@ -195,6 +216,7 @@ fn init(path: &Path) -> Result<Connection> {
 
     for (name, kind) in [
         ("seq", "INTEGER"),
+        ("unit", "INTEGER"),
         ("lane", "INTEGER"),
         ("flag", "INTEGER"),
         ("note", "TEXT"),
@@ -211,6 +233,8 @@ fn init(path: &Path) -> Result<Connection> {
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS command_seq ON output(session,seq) WHERE heading=1",
     )?;
+    catalog::migrate(&tx, profiles)?;
+    resume::init(&tx)?;
     tx.commit()?;
     Ok(db)
 }
@@ -292,7 +316,7 @@ fn decode_spans(value: rusqlite::types::ValueRef<'_>, text: &str) -> Vec<Span> {
 fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
     let tx = db.transaction()?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO output(session,time,heading,level,text,seq,lane,syntax,spans) VALUES(?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO output(session,time,heading,level,text,seq,lane,syntax,spans,unit) VALUES(?,?,?,?,?,?,?,?,?,?)",
     )?;
     let count = batch.rows.len() as i64;
     for line in batch.rows {
@@ -311,6 +335,7 @@ fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
                 _ => None,
             },
             encode_spans(&line.spans),
+            line.unit as i64,
         ])?;
     }
     drop(insert);
@@ -437,6 +462,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                     .unwrap_or(&time)
                     .into(),
                 title,
+                summary: None,
                 spans,
                 heading,
                 tag: if lane > 1 {
@@ -473,6 +499,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
                             time: String::new(),
                             kind: crate::rich::detect(&tail),
                             title: tail,
+                            summary: None,
                             spans,
                             tag: "末行".into(),
                             heading: false,
@@ -482,23 +509,7 @@ fn page(db: &Connection, q: &Query) -> Result<Vec<Item>> {
             }
         }
     } else {
-        let mut stmt = db.prepare(
-            "SELECT id,started,name,protocol,lines FROM sessions
-            WHERE id<=?2 AND matches_text(name||' '||protocol||' '||started) AND in_range(started)
-            ORDER BY id DESC LIMIT ?1",
-        )?;
-        let mut rows = stmt.query(params![limit, q.cursor.unwrap_or(Id::MAX)])?;
-        while let Some(r) = rows.next()? {
-            items.push(Item {
-                id: r.get(0)?,
-                time: r.get(1)?,
-                title: r.get(2)?,
-                spans: Vec::new(),
-                heading: false,
-                kind: crate::rich::Kind::Plain,
-                tag: format!("{}  ·  {} 行", r.get::<_, String>(3)?, r.get::<_, i64>(4)?),
-            });
-        }
+        return catalog::page(db, q);
     }
     Ok(items)
 }
@@ -552,8 +563,8 @@ fn export(db: &Connection, id: Id, path: &Path, raw: bool, filter: Option<&Query
     Ok(())
 }
 impl Archive {
-    pub fn open(path: PathBuf, wake: Option<EventLoopProxy<()>>) -> Self {
-        let mut db = match init(&path) {
+    pub fn open(path: PathBuf, wake: Option<EventLoopProxy<()>>, profiles: &[Profile]) -> Self {
+        let mut db = match init(&path, profiles) {
             Ok(db) => db,
             Err(e) => {
                 return Self {
@@ -577,10 +588,14 @@ impl Archive {
             for action in actions {
                 let result = match action {
                     Action::Stop => break,
-                    Action::Add(id, name, protocol, time) => db
+                    Action::Snapshot(job) => {
+                        job(&mut db);
+                        Ok(())
+                    }
+                    Action::Add(id, title, bucket, time) => db
                         .execute(
-                            "INSERT INTO sessions(id,name,protocol,started) VALUES(?,?,?,?)",
-                            params![id, name, protocol, time],
+                            "INSERT INTO sessions(id,name,protocol,started,profile_name,profile_group) VALUES(?,?,?,?,?,?)",
+                            params![id, title, bucket.protocol, time, bucket.name, bucket.group],
                         )
                         .map(|_| ())
                         .map_err(Into::into),
@@ -660,7 +675,7 @@ impl Archive {
             ..Self::default()
         }
     }
-    pub fn record(&self, title: &str, protocol: Protocol) -> Option<Recording> {
+    pub fn record_profile(&self, title: &str, profile: &Profile) -> Option<Recording> {
         let sender = self.worker.as_ref()?.tx.clone();
         let now = Local::now();
         let id = now.timestamp_nanos_opt()?;
@@ -668,41 +683,91 @@ impl Archive {
             .send(Action::Add(
                 id,
                 title.to_owned(),
-                protocol.label().into(),
+                Bucket::from(profile),
                 now.format("%Y-%m-%d %H:%M:%S").to_string(),
             ))
             .ok()?;
-        Some(Recording {
-            id,
-            sender,
-            batch: Batch::default(),
-            tails: Default::default(),
-        })
+        Some(Recording::new(id, sender, profile))
     }
     pub fn list(&mut self) {
         self.show(None, String::new(), false);
     }
+    // The sidebar and direct links from a terminal start a fresh path.
     pub fn show(&mut self, id: Option<Id>, title: String, headings: bool) {
+        self.parents.clear();
+        self.enter(
+            title,
+            Query {
+                session: id,
+                headings,
+                ..Query::default()
+            },
+        );
+    }
+    fn remember(&mut self) {
+        self.parents.push(Parent {
+            query: self.query.clone(),
+            title: std::mem::take(&mut self.title),
+            trail: std::mem::take(&mut self.trail),
+            scroll: self.scroll,
+            expanded: self.expanded,
+        });
+    }
+    fn enter(&mut self, title: String, query: Query) {
         self.title = title;
-        self.search.clear();
-        self.from.clear();
-        self.to.clear();
+        self.search = query.text.clone();
+        self.from = query.from.clone();
+        self.to = query.to.clone();
         self.expanded = false;
         self.actions = false;
         self.usage_cache = None;
-        self.query = Query {
-            session: id,
-            headings,
+        self.query = query;
+        self.trail.clear();
+        self.fetch();
+    }
+    pub fn open_bucket(&mut self, bucket: Bucket) {
+        self.remember();
+        let title = bucket.name.clone();
+        let query = Query {
+            bucket: Some(bucket),
+            cursor: None,
+            ..self.query.clone()
+        };
+        self.enter(title, query);
+    }
+    pub fn open_session(&mut self, id: Id, title: String) {
+        self.remember();
+        self.enter(
+            title,
+            Query {
+                session: Some(id),
+                ..Query::default()
+            },
+        );
+    }
+    pub fn up(&mut self) {
+        if let Some(parent) = self.parents.pop() {
+            self.enter(parent.title, parent.query);
+            self.trail = parent.trail;
+            self.expanded = parent.expanded;
+            self.resume_scroll = Some(parent.scroll);
+        } else {
+            self.list();
+        }
+    }
+    pub fn latest(&mut self) {
+        let title = std::mem::take(&mut self.title);
+        let query = Query {
+            session: self.query.session,
+            bucket: self.query.bucket.take(),
             ..Query::default()
         };
-        self.reload();
+        self.enter(title, query);
     }
     pub fn reload(&mut self) {
         self.query.text = self.search.trim().into();
         self.query.from = self.from.trim().into();
         self.query.to = self.to.trim().into();
-        self.pattern =
-            crate::filters::pattern(&self.query.text, self.query.regex).unwrap_or_default();
         self.query.cursor = None;
         self.trail.clear();
         self.fetch();
@@ -741,7 +806,10 @@ impl Archive {
         }
     }
     fn fetch(&mut self) {
+        self.pattern =
+            crate::filters::pattern(&self.query.text, self.query.regex).unwrap_or_default();
         self.detail = None;
+        self.resume_scroll = None;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.rows.clear();
         self.layout = Default::default();
@@ -756,7 +824,11 @@ impl Archive {
         if let Some(w) = &self.worker {
             let _ = w.tx.send(Action::Remove(id));
         }
-        self.list();
+        if self.query.session == Some(id) {
+            self.up();
+        } else {
+            self.list();
+        }
     }
     pub fn pending(&self) -> bool {
         self.search.trim() != self.query.text
@@ -844,12 +916,25 @@ impl Archive {
                     match result {
                         Err(e) => return Some(e.to_string()),
                         Ok(mut rows) => {
-                            if rows.last().is_some_and(|r| r.id != 0) && rows.len() > PAGE {
+                            if self.query.bucket.is_some()
+                                && rows.is_empty()
+                                && !self.trail.is_empty()
+                            {
+                                // Deleting the last session on an older page.
+                                self.back();
+                                return None;
+                            }
+                            if (self.query.session.is_some() || self.query.bucket.is_some())
+                                && rows.len() > PAGE
+                                && rows.last().is_some_and(|r| r.id != 0)
+                            {
                                 self.next = rows.pop().map(|row| row.id);
                             }
                             self.rows = rows;
                             self.layout = Default::default();
-                            if self.query.session.is_some() && self.query.start.is_none() {
+                            if let Some(scroll) = self.resume_scroll.take() {
+                                self.scroll = scroll;
+                            } else if self.query.session.is_some() && self.query.start.is_none() {
                                 self.scroll = usize::MAX;
                             }
                         }
@@ -973,9 +1058,9 @@ mod tests {
         let source = "\x1b[1;31m考试\x1b[0m OK\r\nplain\r\n\x1b[2;38;2;9;8;7m末";
         let id;
         {
-            let store = Archive::open(path.clone(), None);
+            let store = Archive::open(path.clone(), None, &[]);
             let mut t = Tab::new(Profile::local());
-            t.log.recording = store.record(&t.title, t.profile.protocol);
+            t.log.recording = store.record_profile(&t.title, &t.profile);
             id = t.log.recording.as_ref().unwrap().id;
             t.feed(source.as_bytes());
             t.log.recording.as_mut().unwrap().tail(
@@ -989,7 +1074,7 @@ mod tests {
                 }],
             );
         }
-        let db = init(&path).unwrap();
+        let db = init(&path, &[]).unwrap();
         let query = Query {
             session: Some(id),
             ..Query::default()
@@ -1047,9 +1132,9 @@ mod tests {
         let id;
         let mut bytes: Vec<u8> = vec![];
         {
-            let store = Archive::open(path.clone(), None);
+            let store = Archive::open(path.clone(), None, &[]);
             let mut tab = Tab::new(Profile::local());
-            tab.log.recording = store.record(&tab.title, tab.profile.protocol);
+            tab.log.recording = store.record_profile(&tab.title, &tab.profile);
             id = tab.log.recording.as_ref().unwrap().id;
             tab.log.command("first");
             for n in 0..6200 {
@@ -1104,7 +1189,7 @@ mod tests {
     fn seek_pages_do_not_shift_during_live_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sqlite3");
-        let db = init(&path).unwrap();
+        let db = init(&path, &[]).unwrap();
         db.execute(
             "INSERT INTO sessions(id,name,protocol,started) VALUES(1,'test','local','')",
             [],
@@ -1147,7 +1232,7 @@ mod tests {
     fn filters_export_marks_and_safe_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.sqlite3");
-        let mut db = init(&path).unwrap();
+        let mut db = init(&path, &[]).unwrap();
         for id in [1, 2] {
             db.execute("INSERT INTO sessions(id,name,protocol,started) VALUES(?,'abc','local','2026-12-17 10:00:00')",[id]).unwrap();
         }
@@ -1206,8 +1291,8 @@ mod tests {
         INSERT INTO sessions VALUES(1,'system','local','2026-12-16 00:00:00',1,'');
         INSERT INTO output VALUES(23,1,'09:42:16',0,0,'host: kept');").unwrap();
         drop(db);
-        drop(init(&path).unwrap());
-        let db = init(&path).unwrap();
+        drop(init(&path, &[]).unwrap());
+        let db = init(&path, &[]).unwrap();
         let result = page(
             &db,
             &Query {

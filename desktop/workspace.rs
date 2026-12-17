@@ -532,7 +532,7 @@ impl App {
         }
     }
     fn logs(&mut self, ui: &mut Ui, r: R) {
-        let t = ui.theme;
+        let t = log_theme(ui.theme);
         let log = &mut self.tabs[self.active].log;
         let (x, y, end) = (r.x, r.y, r.right());
         let filtered = log.filter != 0 || !log.query.is_empty();
@@ -841,7 +841,11 @@ impl App {
             return;
         }
         let mut copied = None;
-        let mut highlights = crate::rich::Highlights::default();
+        let mut highlights = if self.config.plain_text {
+            crate::rich::Highlights::default()
+        } else {
+            crate::rich::Highlights::new(&self.keywords)
+        };
         for (j, &part) in visible.iter().skip(first).take(cap).enumerate() {
             let i = part.index;
             let row = &log.rows[i];
@@ -849,20 +853,11 @@ impl App {
             let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
             use crate::rich::{Kind, Render};
             let kind = if self.config.plain_text || !row.spans.is_empty() {
-                Kind::Plain
+                Kind::Raw
             } else {
                 row.kind
             };
-            let color = ink(
-                t,
-                [
-                    if self.config.light { 0x9aadc4 } else { t.muted },
-                    GOLD,
-                    RED,
-                    BLUE,
-                    0xa2a9bb,
-                ][row.level],
-            );
+            let color = ink(t, [t.muted, GOLD, RED, BLUE, 0xa2a9bb][row.level]);
             let selected = log.selected == Some(row.unit);
             let hit = log.read.hit == Some(row.id) || log.read.issue == Some(row.id);
             if row.heading {
@@ -950,7 +945,7 @@ impl App {
             let click = ui.clickable(R::new(a.x, a.y, a.w - 27., a.h), |p, hover, _| {
                 if hover || selected || hit {
                     let c = if hit {
-                        mix(t.background, ink(t, GOLD), 0.22)
+                        mix(t.background, ink(t, GOLD), 0.16)
                     } else if hover {
                         t.soft
                     } else {
@@ -971,7 +966,7 @@ impl App {
                     p.text(
                         R::new(x + 8., a.y, 70., h),
                         &crate::filters::clock(row),
-                        Text::new(11.5, t.muted),
+                        Text::new(12., t.muted),
                     );
                 }
                 if head && (highlight || !repeated) {
@@ -992,7 +987,7 @@ impl App {
                         t.background,
                     );
                 }
-                part.mark(p, body, row.text.len(), mix(t.background, t.accent, 0.48));
+                part.mark(p, body, row.text.len(), mix(t.background, t.accent, 0.65));
                 Render {
                     mono: &mut self.mono,
                     theme: t,

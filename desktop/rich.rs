@@ -3,7 +3,10 @@ use crate::widgets::*;
 use luma_ui::{Color, Theme};
 use regex::Regex;
 use std::sync::LazyLock;
+mod contrast;
+mod keywords;
 mod render;
+pub use keywords::{KEYWORD_STYLES, Keywords};
 pub use render::{Highlights, Render, cell_width};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub enum Kind {
     Log,
     Stack,
     Columns,
+    Raw,
 }
 impl Kind {
     pub fn badge(self) -> Option<&'static str> {
@@ -111,6 +115,22 @@ static LOG: LazyLock<Regex> = LazyLock::new(|| {
 static CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:pub |fn |let |func |var |const |def |import |from \S+ import |class |struct |enum |use |return[ ;]|print\(|println!|if[ (]|match |for[ (]|while[ (]|async |function |export |package |#include|#!|//|/\*|select .+ from |insert into |update .+ set |create table |</?[a-z]+[ >])").unwrap()
 });
+// A colon in an endpoint or a Windows drive belongs to its original text.
+// Treating it as a key/value separator would remove it in the aligned view.
+fn path_or_endpoint(key: &str, value: &str) -> bool {
+    if value.starts_with("//") {
+        return true;
+    }
+    let Some(last) = key.split_whitespace().next_back() else {
+        return false;
+    };
+    if value.starts_with(['/', '\\']) {
+        return last.len() == 1 && last.as_bytes()[0].is_ascii_alphabetic();
+    }
+    value.starts_with(|c: char| c.is_ascii_digit())
+        && (last.eq_ignore_ascii_case("localhost") || last.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
 pub fn detect(line: &str) -> Kind {
     let s = line.trim();
     if s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()) {
@@ -151,7 +171,7 @@ pub fn detect(line: &str) -> Kind {
         || s.ends_with(';')
         || s.ends_with(" {")
         || s.contains("=>")
-        || s.contains("::")
+        || s.contains("::") && !s.contains("://") && !s.contains("[::")
     {
         return Kind::Code;
     }
@@ -160,10 +180,10 @@ pub fn detect(line: &str) -> Kind {
     }
     if let Some((k, v)) = s.split_once(['=', ':', '：'])
         && !v.trim().is_empty()
-        && !v.starts_with("//")
         && !k.is_empty()
         && k.len() <= 48
         && k.chars().all(|c| c.is_alphanumeric() || " .-_".contains(c))
+        && !path_or_endpoint(k, v)
     {
         return Kind::Pair;
     }
@@ -292,7 +312,7 @@ pub fn format_detail(raw: &str, kind: Kind) -> String {
 
 impl crate::app::App {
     pub fn inspect_line(&mut self, ui: &mut luma_ui::Ui, b: R) {
-        let t = ui.theme;
+        let t = log_theme(ui.theme);
         let (value, kind, first, spans) = self.chrome.inspect.as_mut().unwrap();
         let width = (b.w - 140.).min(800.);
         let formatted = if spans.is_empty() && *kind == Kind::Json {
@@ -327,7 +347,7 @@ impl crate::app::App {
         let body = R::new(r.x + 23., r.y + 65., r.w - 46., r.h - 86.);
         let count = (body.h / 26.) as usize;
         scroll(ui, body, first, lines.len(), count, self.editor.mouse);
-        let mut highlights = Highlights::default();
+        let mut highlights = Highlights::new(&self.keywords);
         for (i, range) in lines.iter().skip(*first).take(count).enumerate() {
             Render {
                 mono: &mut self.mono,
@@ -363,6 +383,12 @@ mod tests {
             ("  at main.rs:1", Kind::Stack),
             ("通常的输出", Kind::Plain),
             ("https://localhost/", Kind::Plain),
+            ("https://example.org:9000/v1/items?retry=1", Kind::Plain),
+            ("https://[::1]:8000/v1", Kind::Plain),
+            ("connect 192.168.1.1:9010", Kind::Plain),
+            ("127.0.0.1:123", Kind::Plain),
+            ("localhost:9000", Kind::Plain),
+            (r"C:\work\logs", Kind::Plain),
         ] {
             assert_eq!(detect(s), k, "{s}");
         }

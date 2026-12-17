@@ -1,4 +1,9 @@
-use super::{Kind, TOKENS, keyword};
+use super::{
+    Keywords, Kind, TOKENS,
+    contrast::readable,
+    keyword,
+    keywords::{Hint, hints},
+};
 use crate::{
     mono::{Face, Mono},
     terminal::Span,
@@ -32,6 +37,41 @@ impl Style {
             underline: false,
         }
     }
+    fn bold(fg: Color) -> Self {
+        let mut style = Self::normal(fg);
+        style.face.bold = true;
+        style
+    }
+    fn italic(fg: Color) -> Self {
+        let mut style = Self::normal(fg);
+        style.face.italic = true;
+        style
+    }
+    fn underlined(fg: Color) -> Self {
+        Self {
+            underline: true,
+            ..Self::normal(fg)
+        }
+    }
+    fn custom(group: usize, t: Theme) -> Self {
+        match group {
+            1 => Self::italic(ink(t, 0x9bb8ac)),
+            2 => Self::bold(ink(t, GOLD)),
+            3 => Self::underlined(ink(t, RED)),
+            _ => Self::bold(t.accent),
+        }
+    }
+    fn hint(hint: Hint, t: Theme) -> Self {
+        match hint {
+            Hint::Failure => Self::bold(ink(t, RED)),
+            Hint::Success => Self::bold(ink(t, 0x9bb8ac)),
+            Hint::Warning => Self::bold(ink(t, GOLD)),
+            Hint::Tip => Self::italic(t.accent),
+            Hint::Link => Self::underlined(t.accent),
+            Hint::Location => Self::normal(mix(t.accent, t.text, 0.22)),
+            Hint::Measure => Self::normal(ink(t, GOLD)),
+        }
+    }
     fn terminal(span: &Span, t: Theme) -> Self {
         let mut fg = ansi(span.fg, t.text);
         let mut bg = ansi(span.bg, t.background);
@@ -42,7 +82,7 @@ impl Style {
             fg = mix(fg, bg, 0.38);
         }
         Self {
-            fg,
+            fg: readable(fg, bg, span.dim),
             bg: (span.inverse || span.bg != vt100::Color::Default).then_some(bg),
             face: Face {
                 bold: span.bold,
@@ -62,13 +102,22 @@ struct Run {
 /// theme and search expression remain fixed during that list's paint pass.
 /// Keep only the most recent row so consecutive wraps reuse its tokenization.
 #[derive(Default)]
-pub struct Highlights {
+pub struct Highlights<'k> {
+    keywords: Option<&'k Keywords>,
+    custom: Vec<Run>,
     key: Option<(usize, usize, Kind)>,
     syntax: Vec<Run>,
     matches: Vec<Range<usize>>,
 }
 
-impl Highlights {
+impl<'k> Highlights<'k> {
+    pub fn new(keywords: &'k Keywords) -> Self {
+        Self {
+            keywords: Some(keywords),
+            ..Self::default()
+        }
+    }
+
     fn prepare(&mut self, line: &str, kind: Kind, theme: Theme, search: Option<&Regex>) {
         let key = (line.as_ptr().addr(), line.len(), kind);
         if self.key == Some(key) {
@@ -88,7 +137,32 @@ impl Highlights {
             }
         }
         self.syntax.clear();
+        self.custom.clear();
+        if kind == Kind::Raw {
+            return;
+        }
+        if let Some(keywords) = self.keywords {
+            for (range, group) in keywords.find(line) {
+                let style = Style::custom(group, theme);
+                if let Some(last) = self.custom.last_mut()
+                    && last.range.end == range.start
+                    && last.style == style
+                {
+                    last.range.end = range.end;
+                } else {
+                    self.custom.push(Run { range, style });
+                }
+            }
+        }
         match kind {
+            Kind::Plain => {
+                for (range, hint) in hints(line) {
+                    self.syntax.push(Run {
+                        range,
+                        style: Style::hint(hint, theme),
+                    });
+                }
+            }
             Kind::Pair => {
                 if let Some(i) = line.find([':', '：', '=']) {
                     self.syntax.push(Run {
@@ -162,15 +236,15 @@ fn syntax(line: &str, token: regex::Match<'_>, kind: Kind, t: Theme) -> Style {
     }
 }
 
-pub struct Render<'a> {
+pub struct Render<'a, 'k> {
     pub mono: &'a mut Mono,
     pub theme: Theme,
     pub size: f32,
     pub search: Option<&'a Regex>,
-    pub highlights: &'a mut Highlights,
+    pub highlights: &'a mut Highlights<'k>,
 }
 
-impl Render<'_> {
+impl Render<'_, '_> {
     pub fn draw_command(&mut self, p: &mut Painter, area: R, value: &str, range: Range<usize>) {
         self.draw_range(p, area, value, Kind::Heading, range, &[]);
     }
@@ -195,10 +269,11 @@ impl Render<'_> {
         let t = self.theme;
         // A styled row already has an intentional palette. Leave unstyled
         // gaps in that row in the terminal default colour too.
-        let kind = if spans.is_empty() { kind } else { Kind::Plain };
+        let kind = if spans.is_empty() { kind } else { Kind::Raw };
         self.highlights.prepare(value, kind, t, self.search);
         if part.len() == value.len()
             && self.highlights.matches.is_empty()
+            && self.highlights.custom.is_empty()
             && self.aligned(p, area, value, kind)
         {
             return;
@@ -219,13 +294,7 @@ impl Render<'_> {
             );
         }
         let base = match kind {
-            Kind::Heading => Style {
-                face: Face {
-                    bold: true,
-                    italic: false,
-                },
-                ..Style::normal(t.accent)
-            },
+            Kind::Heading => Style::bold(t.accent),
             Kind::Add | Kind::Remove => Style::normal(kind.color(t)),
             _ => Style::normal(t.text),
         };
@@ -233,7 +302,10 @@ impl Render<'_> {
         let fs = (self.size - 0.5).max(11.);
         let mut x = area.x;
         let runs = &self.highlights.syntax;
+        let custom = &self.highlights.custom;
         let hits = &self.highlights.matches;
+        let mut mark = custom.partition_point(|s| s.range.end <= range.start);
+        let mut active_style = None;
         let mut run = runs.partition_point(|s| s.range.end <= range.start);
         let mut native = spans.partition_point(|s| s.end <= range.start);
         let mut hit = hits.partition_point(|s| s.end <= range.start);
@@ -245,14 +317,23 @@ impl Render<'_> {
             while runs.get(run).is_some_and(|s| s.range.end <= start) {
                 run += 1;
             }
+            while custom.get(mark).is_some_and(|s| s.range.end <= start) {
+                mark += 1;
+            }
             while spans.get(native).is_some_and(|s| s.end <= start) {
                 native += 1;
+                active_style = None;
             }
             while hits.get(hit).is_some_and(|s| s.end <= start) {
                 hit += 1;
             }
             let style = if let Some(s) = spans.get(native).filter(|s| s.start <= start) {
-                Style::terminal(s, t)
+                *active_style.get_or_insert_with(|| Style::terminal(s, t))
+            } else if let Some(s) = custom
+                .get(mark)
+                .filter(|s| s.range.start < start + glyph.len())
+            {
+                s.style
             } else if let Some(s) = runs.get(run).filter(|s| s.range.start <= start) {
                 s.style
             } else {
@@ -263,15 +344,14 @@ impl Render<'_> {
             if let Some(bg) = style.bg {
                 p.rounded(r, 0., bg);
             }
+            let mut fg = style.fg;
             if hits.get(hit).is_some_and(|s| s.start < start + glyph.len()) {
-                p.rounded(
-                    R::new(x, r.y + 2., w, r.h - 4.),
-                    0.,
-                    mix(style.bg.unwrap_or(t.background), ink(t, GOLD), 0.40),
-                );
+                let bg = mix(style.bg.unwrap_or(t.background), ink(t, GOLD), 0.40);
+                p.rounded(R::new(x, r.y + 2., w, r.h - 4.), 0., bg);
+                fg = readable(fg, bg, false);
             }
             if glyph != " " && glyph != "\t" {
-                self.mono.draw_styled(p, r, glyph, fs, style.fg, style.face);
+                self.mono.draw_styled(p, r, glyph, fs, fg, style.face);
             }
             if style.underline {
                 p.rounded(R::new(x, r.bottom() - 2., w, 1.), 0., style.fg);
@@ -382,9 +462,78 @@ mod tests {
         };
         let style = Style::terminal(&span, t);
         let red = ansi(span.fg, t.text);
-        assert_eq!(style.fg, mix(0x0a141e, red, 0.38));
+        assert_eq!(style.fg, readable(mix(0x0a141e, red, 0.38), red, true));
         assert_eq!(style.bg, Some(red));
         assert!(style.face.bold && style.face.italic && style.underline);
+    }
+
+    #[test]
+    fn user_marks_do_not_change_raw_text_or_disable_search() {
+        let keywords = Keywords::new(&[
+            "设备".into(),
+            "connection reset".into(),
+            "延迟".into(),
+            "HTTP 503".into(),
+        ]);
+        let mut h = Highlights::new(&keywords);
+        let t = log_theme(palette(0));
+        let line = "设备 失败 Connection reset 延迟 HTTP 503";
+        let re = Regex::new("503").unwrap();
+        h.prepare(line, Kind::Plain, t, Some(&re));
+        assert_eq!(h.syntax.len(), 1);
+        assert_eq!(&line[h.syntax[0].range.clone()], "失败");
+        assert_eq!(h.custom.len(), 4);
+        assert!(h.custom[0].style.face.bold);
+        assert!(h.custom[1].style.face.italic);
+        assert_eq!(h.custom[2].style.fg, ink(t, GOLD));
+        assert!(h.custom[3].style.underline);
+        h.prepare(line, Kind::Log, t, Some(&re));
+        assert_eq!(h.custom.len(), 4);
+        h.prepare(line, Kind::Raw, t, Some(&re));
+        assert!(h.syntax.is_empty() && h.custom.is_empty());
+        assert_eq!(&line[h.matches[0].clone()], "503");
+    }
+
+    #[test]
+    fn personal_phrase_styles_continue_across_visual_lines() {
+        let keywords = Keywords::new(&[
+            String::new(),
+            String::new(),
+            String::new(),
+            "connection reset".into(),
+        ]);
+        let mut h = Highlights::new(&keywords);
+        let t = log_theme(palette(0));
+        let line = "  connection reset  ";
+        let mut mono = Mono::default();
+        let mut ctx = Context::default();
+        let mut pixels = Pixmap::new(90, 48).unwrap();
+        ctx.render(&mut pixels, 1., |ui| {
+            ui.clear(t.background);
+            let mut renderer = Render {
+                mono: &mut mono,
+                theme: t,
+                size: 15.,
+                search: None,
+                highlights: &mut h,
+            };
+            for (i, range) in crate::wrapping::ranges(line, 10).into_iter().enumerate() {
+                renderer.draw_range(
+                    &mut ui.paint,
+                    R::new(0., i as f32 * 24., 90., 24.),
+                    line,
+                    Kind::Plain,
+                    range,
+                    &[],
+                );
+            }
+        });
+        // The underline begins and ends exactly where the phrase does.
+        let expected = ink(t, RED).to_be_bytes();
+        for (x, y) in [(18, 22), (89, 22), (0, 46), (71, 46)] {
+            let i = (y * 90 + x) * 4;
+            assert_eq!(&pixels.data()[i..i + 3], &expected[1..]);
+        }
     }
 
     #[test]
@@ -396,12 +545,13 @@ mod tests {
             start: 1,
             end: line.len() - 1,
             fg: vt100::Color::Rgb(255, 0, 0),
-            bg: vt100::Color::Rgb(0, 10, 100),
+            bg: vt100::Color::Rgb(0, 10, 50),
             bold: true,
             underline: true,
             ..Span::default()
         }];
-        let mut highlights = Highlights::default();
+        let keywords = Keywords::new(&[String::new(), String::new(), String::new(), "考试".into()]);
+        let mut highlights = Highlights::new(&keywords);
         let mut mono = Mono::default();
         let mut ctx = Context::default();
         let mut pixels = Pixmap::new(36, 48).unwrap();
@@ -434,13 +584,14 @@ mod tests {
                 pixels.data()[i + 2],
             ])
         };
+        assert!(highlights.custom.is_empty());
         // Default cells keep the terminal palette even in a detected diff.
         assert_eq!(color(2, 0), t.background);
         assert_eq!(color(33, 24), t.background);
         // Sample spaces so glyph metrics of the host font cannot affect this check.
         for (x, y) in [(13, 0), (22, 24)] {
-            assert_eq!(color(x, y), 0x000a64);
-            assert_eq!(color(x, y + 2), mix(0x000a64, ink(t, GOLD), 0.40));
+            assert_eq!(color(x, y), 0x000a32);
+            assert_eq!(color(x, y + 2), mix(0x000a32, ink(t, GOLD), 0.40));
             assert_eq!(color(x, y + 22), 0xff0000);
         }
     }

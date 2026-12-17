@@ -57,6 +57,15 @@ pub fn palette(variant: usize) -> Theme {
         }
     }
 }
+/// Keep the terminal palette intact while giving small log text and
+/// timestamps a little more separation from the panel behind them.
+pub fn log_theme(mut t: Theme) -> Theme {
+    let light = t.background == 0xf5f6f8;
+    t.text = mix(t.text, if light { 0x070c15 } else { 0xffffff }, 0.58);
+    t.muted = mix(t.muted, t.text, 0.25);
+    t.accent = mix(t.accent, t.text, 0.13);
+    t
+}
 pub fn ink(t: Theme, c: Color) -> Color {
     if c == ACCENT || c == BLUE {
         return t.accent;

@@ -3,7 +3,7 @@ use crate::{
     config::Entry,
     widgets::*,
 };
-use luma_ui::Ui;
+use luma_ui::{Ui, mix};
 
 impl App {
     pub fn library(&mut self, ui: &mut Ui, r: R) {
@@ -316,24 +316,129 @@ impl App {
             self.dirty = true;
         }
         rule(ui, R::new(left, y + 209., r.w, 1.));
-        if btn(ui, R::new(left, y + 235., 123., 36.), "导入背景图") {
+        let t = log_theme(ui.theme);
+        sub(ui, R::new(left, y + 222., w, 25.), "日志关键词");
+        let style = self.keyword_style;
+        let hint = format!("{}词 · 用逗号分隔", crate::rich::KEYWORD_STYLES[style]);
+        self.editor.field(
+            ui,
+            "log_keywords",
+            R::new(left, y + 252., w, 37.),
+            &cfg.log_keywords[style],
+            &hint,
+        );
+        sub(ui, R::new(right - w, y + 222., w, 25.), "标记样式");
+        let step = (w + 4.) / 4.;
+        for (i, label) in crate::rich::KEYWORD_STYLES.iter().enumerate() {
+            let cell = R::new(right - w + i as f32 * step, y + 252., step - 4., 37.);
+            let color = ink(t, [BLUE, 0x9bb8ac, GOLD, RED][i]);
+            let active = style == i;
+            if ui.clickable(cell, |p, hover, _| {
+                p.rounded(
+                    cell,
+                    7.,
+                    if active {
+                        color
+                    } else if hover {
+                        t.muted
+                    } else {
+                        t.border
+                    },
+                );
+                p.rounded(
+                    cell.inset(1.),
+                    6.,
+                    mix(t.background, color, if active { 0.16 } else { 0.04 }),
+                );
+                let label_rect = R::new(cell.x + 9., cell.y, cell.w - 9., cell.h);
+                p.circle(
+                    cell.cx() - 18.,
+                    cell.cy(),
+                    if cfg.log_keywords[i].trim().is_empty() {
+                        2.5
+                    } else {
+                        4.
+                    },
+                    color,
+                );
+                p.text(
+                    label_rect,
+                    label,
+                    luma_ui::Text::new(13.5, color).bold().center(),
+                );
+            }) {
+                self.keyword_style = i;
+                self.editor.focus("log_keywords");
+                ui.request_redraw();
+            }
+        }
+        let preview = R::new(left, y + 300., r.w, 36.);
+        fill(ui, preview, 7., t.surface);
+        sub(ui, R::new(left + 12., preview.y, 50., preview.h), "预览");
+        let mut sample = (style..style + 4)
+            .filter_map(|i| {
+                cfg.log_keywords[i % 4]
+                    .split([',', '，'])
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join("   ");
+        if !sample.is_empty() {
+            sample.push_str("   ");
+        }
+        sample.push_str("连接成功   24 ms   Retry   timeout   https://example.org");
+        let area = R::new(left + 65., preview.y, preview.w - 76., preview.h);
+        let mut highlights = crate::rich::Highlights::new(&self.keywords);
+        crate::rich::Render {
+            mono: &mut self.mono,
+            theme: t,
+            size: 14.,
+            search: None,
+            highlights: &mut highlights,
+        }
+        .draw_range(
+            &mut ui.paint,
+            area,
+            &sample,
+            crate::rich::Kind::Plain,
+            0..sample.len(),
+            &[],
+        );
+        rule(ui, R::new(left, y + 346., r.w, 1.));
+        if btn(ui, R::new(left, y + 366., 123., 36.), "导入背景图") {
             let result = self.wallpaper();
             self.check(result);
             return;
         }
-        if cfg.wallpaper.is_some() && ghost(ui, R::new(left + 130., y + 235., 78., 36.), "移除") {
+        if cfg.wallpaper.is_some() && ghost(ui, R::new(left + 130., y + 366., 78., 36.), "移除") {
             cfg.wallpaper = None;
             self.chrome.wall = None;
             self.dirty = true;
         }
-        if btn(ui, R::new(right - 122., y + 235., 122., 36.), "使用引导") {
+        if btn(ui, R::new(right - 122., y + 366., 122., 36.), "使用引导") {
             self.chrome.welcome = true;
         }
-        rule(ui, R::new(left, y + 298., r.w, 1.));
-        if btn(ui, R::new(left, y + 325., 110., 38.), "导入配置") {
+        if ui.at(R::new(left, y + 416., w, 32.), |ui| {
+            ui.switch("启动时恢复会话", &mut cfg.restore_sessions)
+        }) {
+            if !cfg.restore_sessions {
+                cfg.reconnect_remote = false;
+            }
+            self.dirty = true;
+        }
+        if cfg.restore_sessions
+            && ui.at(R::new(right - w, y + 416., w, 32.), |ui| {
+                ui.switch("自动重连远程终端", &mut cfg.reconnect_remote)
+            })
+        {
+            self.dirty = true;
+        }
+        rule(ui, R::new(left, y + 463., r.w, 1.));
+        if btn(ui, R::new(left, y + 480., 110., 38.), "导入配置") {
             self.confirm = Some(Confirm::Import);
         }
-        if btn(ui, R::new(left + 120., y + 325., 110., 38.), "导出配置")
+        if btn(ui, R::new(left + 120., y + 480., 110., 38.), "导出配置")
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("LumaTerm.json")
                 .save_file()
@@ -343,7 +448,7 @@ impl App {
         }
         if danger(
             ui,
-            R::new(right - 122., y + 325., 122., 38.),
+            R::new(right - 122., y + 480., 122., 38.),
             "清除已存密码",
         ) {
             self.confirm = Some(Confirm::Forget);
