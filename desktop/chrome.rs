@@ -317,21 +317,21 @@ impl App {
         match self.page{
             Page::Session=>{
                 let tab=&self.tabs[self.active];
-                steps.push((R::new(x+8.,top+6.,w-16.,69.),"会话视图","终端和日志随时切换。SSH 的文件页支持 SFTP 上传和下载。同一会话下的多个终端共用一份日志。"));
+                steps.push((R::new(x+8.,top+6.,w-16.,51.),"会话视图","终端和日志随时切换。SSH 的文件页支持 SFTP 上传和下载。同一会话下的多个终端共用一份日志。"));
                 if tab.mode==Mode::Logs{
-                    steps.push((R::new(x+12.,top+82.,w-24.,93.),"查找与美化","点自动排版切回原文，行尾箭头查看详情。.* 开启正则，级别可多选。F3 定位匹配。AI 仅发送预览内容。"));
-                    steps.push((R::new(b.w-w*0.27,top+174.,w*0.27-12.,b.h-top-280.),"命令时间线","悬停预览，单击展开整组输出。展开时间线后可为起点和终点加说明。滚动暂停跟随，End 回到最新。"));
+                    steps.push((R::new(x+12.,top+62.,w-24.,58.),"日志工具栏","筛选可多选级别。F3 查找，F8 定位告警或错误，Shift 反向。空格暂停跟随。更多菜单可暂存、切换原文和清屏。"));
+                    steps.push((R::new(b.w-w*0.27,top+110.,w*0.27-12.,b.h-top-180.),"命令时间线","点击时间线标题展开，给起点和终点加说明。点击命令定位，行尾箭头查看详情。按 End 回到最新。"));
                 }else if tab.mode==Mode::Screen{
-                    steps.push((R::new(x+10.,top+80.,w-20.,46.),"并行终端","＋ 新开一个独立终端，× 只关闭当前终端。点击终端输入，Ctrl + C 中断，Ctrl + Shift + C / V 复制粘贴。"));
+                    steps.push((R::new(x+10.,top+64.,w-20.,44.),"并行终端","＋ 新开一个独立终端，× 只关闭当前终端。点击终端输入，Ctrl + C 中断，Ctrl + Shift + C / V 复制粘贴。"));
                 }else{steps.push((main,"文件","选择目录后单击文件操作按钮。左侧为本机，右侧为远端。"));}
-                if tab.mode!=Mode::Files{steps.push((R::new(x+11.,b.h-95.,w-22.,82.),"命令栏","Ctrl + Shift + K 聚焦，↑ ↓ 选择历史，Tab 补全，Enter 执行，Esc 返回。行首空格只跳过历史，回显仍会归档。"));}
+                if tab.mode!=Mode::Files{steps.push((R::new(x+11.,b.h-62.,w-22.,52.),"命令栏","Ctrl + Shift + K 聚焦，↑ ↓ 选择历史，Tab 补全，Enter 执行，Esc 返回。行首空格只跳过历史，回显仍会归档。"));}
             }
             Page::Recordings=>{
-                steps.push((R::new(x+14.,top+12.,w-28.,148.),"归档筛选","输入日期、时分或日期加时间，按 Enter 查询。单个会话可多选级别或用 .* 正则。点命令从对应位置往后看。"));
-                steps.push((main,"保存与清理","可导出全文、当前筛选或原始字节。外部打开会生成本机明文副本。清理会跳过本窗口正在记录的会话。"));
+                steps.push((R::new(x+14.,top+12.,w-28.,148.),"归档筛选","打开筛选，输入日期或时分，按 Enter 查询。可以多选级别或用 .* 正则，点击命令回看。"));
+                steps.push((main,"保存与清理","点右上角更多，导出筛选结果或选择外部应用打开。外部打开会生成明文副本。清理会跳过本窗口正在记录的会话。"));
             }
-            Page::Settings=>steps.push((main,"偏好设置","选择主题、背景图和动画。AI 美化需要本机已配置的 DSH，日志发送前可以检查内容。")),
-            Page::Home=>{steps.push((R::new(x+16.,top+16.,w-32.,204.),"打开连接","点击 SSH、Telnet 或本地终端。Ctrl + Shift + N 新建连接，Ctrl + Shift + T 打开本地终端。"));steps.push((R::new(x+16.,top+222.,w-32.,b.h-top-240.),"管理主机","按名称、分组、主机查找已保存的连接。收藏可将常用连接置顶。"));}
+            Page::Settings=>steps.push((main,"偏好设置","更换主题、背景和动画。回滚行数对新终端生效，完整记录在终端归档里。")),
+            Page::Home=>{steps.push((R::new(x+16.,top+16.,w-32.,161.),"打开连接","点击 SSH、Telnet 或本地终端。Ctrl + Shift + N 新建连接，Ctrl + Shift + T 打开本地终端。"));steps.push((R::new(x+16.,top+187.,w-32.,b.h-top-200.),"管理主机","按名称、分组、主机查找已保存的连接。收藏可将常用连接置顶。"));}
             Page::Form=>steps.push((main,"连接设置","填写主机和端口。SSH 首次连接需要核对指纹，记住的密码使用系统钥匙串。Telnet 只建议在可信网络使用。")),
             _=>steps.push((main,"命令管理","在快捷命令、历史和暂存区之间切换。可以将命令填入当前会话，检查后再执行。"))
         }

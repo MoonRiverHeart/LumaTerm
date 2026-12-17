@@ -1,5 +1,4 @@
 use crate::{
-    ai::Style,
     app::{App, Page},
     config::{Entry, Protocol},
     files::Request,
@@ -29,45 +28,73 @@ impl App {
             Status::Verify(_) => "待确认",
         };
         let color = if live { t.accent } else { ink(t, GOLD) };
-        let recording = if self.archive.error.is_some() {
-            "归档异常"
-        } else if tab.log.recording.is_some() {
-            "自动归档"
+        let desc = if !live {
+            status.to_string()
+        } else if self.archive.error.is_some() {
+            "归档异常".into()
         } else {
-            "未归档"
+            match profile.protocol {
+                Protocol::Local => {
+                    if tab.log.recording.is_some() {
+                        String::new()
+                    } else {
+                        "未归档".into()
+                    }
+                }
+                Protocol::Telnet => profile.endpoint(),
+                Protocol::Ssh => profile.account(),
+            }
         };
-        let desc = match profile.protocol {
-            Protocol::Local => "本地 Shell".into(),
-            Protocol::Telnet => profile.endpoint(),
-            Protocol::Ssh => profile.account(),
-        };
-        ui.paint.circle(r.x + 26., r.y + 26., 4., color);
+        let right = r.right() - if ssh { 270. } else { 197. } - if live { 0. } else { 100. };
+        let title_width = (ui.paint.measure(&tab.title, Text::new(17., t.text).bold()) + 4.)
+            .min((right - r.x - 48.) * 0.65);
+        ui.paint.circle(
+            r.x + 24.,
+            r.y + 30.,
+            4.,
+            if live { ink(t, 0x9bb8ac) } else { color },
+        );
         bold(
             ui,
-            R::new(r.x + 40., r.y + 11., r.w - 435., 30.),
+            R::new(r.x + 37., r.y, title_width, 60.),
             &tab.title,
             17.,
             t.text,
         );
+        let left = r.x + title_width + 51.;
+        let issues = tab.log.counts[1] + tab.log.counts[2];
+        let warn = issues > 0 && tab.mode == Mode::Logs;
+        let width = if warn { 103. } else { 0. };
         sub(
             ui,
-            R::new(r.x + 40., r.y + 39., r.w - 435., 23.),
-            &format!("{status}   ·   {desc}   ·   {recording}"),
+            R::new(left, r.y, (right - left - width).max(0.), 60.),
+            &desc,
         );
+        if warn {
+            let a = R::new(right - 94., r.y + 14., 102., 32.);
+            let c = ink(t, if tab.log.counts[2] > 0 { RED } else { GOLD });
+            if ui.clickable(a, |p, h, _| {
+                p.rounded(a, 7., mix(t.background, c, if h { 0.19 } else { 0.105 }));
+                p.text(a, &format!("异常 {issues}  ›"), Text::new(13., c).center());
+            }) {
+                tab.log.problem(false);
+                self.editor.focus("");
+            }
+        }
         let modes = if ssh {
             &["终端", "日志", "文件"][..]
         } else {
             &["终端", "日志"][..]
         };
         let mut index = tab.mode as usize;
-        let mw = 82. * modes.len() as f32;
+        let mw = 75. * modes.len() as f32;
         if !matches!(tab.status, Status::Verify(_) | Status::Connecting)
             && ui.at(
                 R::new(
                     r.right() - mw - if live { 18. } else { 120. },
-                    r.y + 16.,
+                    r.y + 12.,
                     mw,
-                    40.,
+                    36.,
                 ),
                 |ui| ui.segmented(modes, &mut index),
             )
@@ -78,15 +105,15 @@ impl App {
         if matches!(tab.status, Status::Closed(_))
             && primary(
                 ui,
-                R::new(r.right() - 102., r.y + 18., 82., 36.),
+                R::new(r.right() - 102., r.y + 12., 82., 36.),
                 "重新连接",
             )
         {
             self.reconnect();
             return;
         }
-        rule(ui, R::new(r.x, r.y + 73., r.w, 1.));
-        let mut body = R::new(r.x + 18., r.y + 90., r.w - 36., r.h - 106.);
+        rule(ui, R::new(r.x, r.y + 59., r.w, 1.));
+        let mut body = R::new(r.x + 18., r.y + 74., r.w - 36., r.h - 90.);
         if tab.mode == Mode::Screen {
             self.lane_bar(ui, R::new(body.x, body.y - 5., body.w, 32.));
             body.y += 34.;
@@ -172,22 +199,27 @@ impl App {
             self.files_view(ui, body);
             return;
         }
-        if self.pin_history && body.w >= 760. && self.preview.is_none() {
+        if self.pin_history && body.w >= 760. {
             let region = R::new(body.right() - 230., body.y, 230., body.h);
             self.pinned(ui, region);
             body.w -= 246.;
         }
         let mode = self.tabs[i].mode;
-        let inner = R::new(body.x, body.y, body.w, body.h - 81.);
+        let inner = R::new(
+            body.x,
+            body.y,
+            body.w,
+            if live { body.h - 53. } else { body.h },
+        );
         if mode == Mode::Screen {
             self.screen(ui, inner);
         } else {
             self.logs(ui, inner);
         }
-        if self.page != Page::Session || self.preview.is_some() {
+        if self.page != Page::Session {
             return;
         }
-        self.command_bar(ui, R::new(body.x, body.bottom() - 70., body.w, 70.));
+        self.command_bar(ui, R::new(body.x, body.bottom() - 40., body.w, 40.));
     }
     fn pinned(&mut self, ui: &mut Ui, r: R) {
         let t = ui.theme;
@@ -261,11 +293,10 @@ impl App {
         if tab.status != Status::Live {
             return;
         }
-        let raw = self.raw();
         self.editor.field(
             ui,
             "draft",
-            R::new(r.x, r.y, r.w - 90., 40.),
+            R::new(r.x, r.y, r.w - 166., 40.),
             &tab.draft,
             "输入命令",
         );
@@ -275,20 +306,13 @@ impl App {
             self.check(res);
             return;
         }
-        let hint = if raw {
-            format!("{} × {}", tab.size.0, tab.size.1)
-        } else if tab.mode == Mode::Logs {
-            format!("实时区  {} 行", tab.log.rows.len())
-        } else {
-            String::new()
-        };
-        sub(ui, R::new(r.x + 2., r.y + 47., r.w - 200., 24.), &hint);
-        if ghost(ui, R::new(r.right() - 161., r.y + 45., 72., 26.), "粘贴") {
+        if icon_btn(ui, R::new(r.right() - 160., r.y + 2., 32., 36.), "paste") {
+            self.editor.focus("draft");
             let res = self.paste();
             self.check(res);
             return;
         }
-        if ghost(ui, R::new(r.right() - 88., r.y + 45., 88., 26.), "命令历史") {
+        if icon_btn(ui, R::new(r.right() - 124., r.y + 2., 32., 36.), "history") {
             if ui.bounds().w >= 1026. {
                 self.pin_history ^= true;
             } else {
@@ -308,7 +332,7 @@ impl App {
             let area = R::new(
                 r.x,
                 r.y - 14. - n as f32 * 35.,
-                r.w - 90.,
+                r.w - 166.,
                 n as f32 * 35. + 10.,
             );
             panel(ui, area);
@@ -343,7 +367,7 @@ impl App {
         ((size * 0.63).round(), size + self.config.spacing as f32)
     }
     pub fn select(&mut self, down: bool) {
-        if self.page != Page::Session || self.preview.is_some() {
+        if self.page != Page::Session {
             return;
         }
         let (cw, ch) = self.cell();
@@ -484,171 +508,189 @@ impl App {
             tab.parser.screen_mut().set_scrollback(0);
         }
     }
-    fn preview_view(&mut self, ui: &mut Ui, r: R) {
-        let t = ui.theme;
-        let Some(lines) = &self.preview else {
-            return;
-        };
-        panel(ui, r);
-        let a = r.inset(16.);
-        bold(
-            ui,
-            R::new(a.x, a.y, a.w, 26.),
-            &format!("AI 美化   ·   预览 {} 行输出", lines.len()),
-            16.,
-            t.text,
-        );
-        sub(
-            ui,
-            R::new(a.x, a.y + 32., a.w, 25.),
-            "仅发送下方内容和排版要求给 DSH，后续输出不会加入。",
-        );
-        let list = R::new(a.x, a.y + 70., a.w, a.h - 130.);
-        fill(ui, list, 8., t.background);
-        let rows: Vec<_> = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(i, (_, line))| {
-                crate::library::wrap(line, ((list.w - 82.) / 14.) as usize)
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(n, value)| {
-                        (
-                            if n == 0 {
-                                (i + 1).to_string()
-                            } else {
-                                String::new()
-                            },
-                            value,
-                        )
-                    })
-            })
-            .collect();
-        let cap = ((list.h - 16.) / 22.) as usize;
-        scroll(
-            ui,
-            list,
-            &mut self.preview_scroll,
-            rows.len(),
-            cap,
-            self.editor.mouse,
-        );
-        for (row, (num, content)) in rows.iter().skip(self.preview_scroll).take(cap).enumerate() {
-            let y = list.y + 8. + row as f32 * 22.;
-            sub(ui, R::new(list.x + 10., y, 42., 22.), num);
-            text(
-                ui,
-                R::new(list.x + 58., y, list.w - 70., 22.),
-                content,
-                13.,
-                t.text,
-            );
-        }
-        self.editor.field(
-            ui,
-            "ai",
-            R::new(a.x, a.bottom() - 40., a.w - 173., 38.),
-            &self.preference,
-            "排版要求（可选），如突出错误、对齐键值",
-        );
-        if ghost(
-            ui,
-            R::new(a.right() - 164., a.bottom() - 40., 56., 38.),
-            "取消",
-        ) {
-            self.preview = None;
-            self.editor.focus("");
-        }
-        if primary(
-            ui,
-            R::new(a.right() - 102., a.bottom() - 40., 102., 38.),
-            "发送美化",
-        ) {
-            let result = self.start_ai();
-            self.check(result);
-        }
-    }
     fn logs(&mut self, ui: &mut Ui, r: R) {
-        if self.preview.is_some() {
-            self.preview_view(ui, r);
-            return;
-        }
         let t = ui.theme;
         let log = &mut self.tabs[self.active].log;
-        let x = r.x;
-        let y = r.y;
-        let end = r.right();
-        let w = r.w - 367.;
+        let (x, y, end) = (r.x, r.y, r.right());
+        let filtered = log.filter != 0 || !log.query.is_empty();
+        let reading = log.read.top.is_some() || log.read.paused.is_some();
+        let search_controls = if filtered || log.read.resume_filter.is_some() {
+            134.
+        } else {
+            0.
+        };
+        let actions = end - 239.;
+        let search_end = actions - search_controls - 8.;
         self.editor.field(
             ui,
             "filter",
-            R::new(x, y, w, 34.),
+            R::new(x, y, search_end - x, 35.),
             &log.query,
-            "搜索输出或命令",
+            "搜索日志",
         );
         if button(
             ui,
-            R::new(end - 359., y, 48., 34.),
-            ".*",
-            if log.regex { 4 } else { 0 },
-        ) {
-            log.regex ^= true;
-            log.change_filter();
-        }
-        if button(
-            ui,
-            R::new(end - 304., y, 84., 34.),
-            "仅匹配行",
-            if self.config.filter_only_matching {
-                4
+            R::new(actions, y, 72., 35.),
+            if log.filter != 0 {
+                "已筛选"
             } else {
-                0
+                "筛选"
             },
-        ) {
-            self.config.filter_only_matching ^= true;
-            log.change_filter();
-            self.dirty = true;
-        }
-        if button(
-            ui,
-            R::new(end - 213., y, 85., 34.),
-            if self.config.plain_text {
-                "原文"
-            } else {
-                "自动排版"
-            },
-            if self.config.plain_text { 0 } else { 4 },
-        ) {
-            self.config.plain_text ^= true;
-            self.dirty = true;
-        }
-        if button(
-            ui,
-            R::new(end - 122., y, 122., 34.),
-            &crate::filters::label(log.filter),
-            if log.filter != 0 || self.chrome.levels {
+            if self.chrome.levels
+                || log.filter != 0
+                || log.regex
+                || self.config.filter_only_matching
+            {
                 4
             } else {
                 0
             },
         ) {
             self.chrome.levels ^= true;
+            log.more = false;
         }
-        let y = if self.chrome.levels {
-            if crate::filters::levels(ui, R::new(x, y + 41., r.w, 31.), &mut log.filter) {
+        let added = log.paused_count();
+        let follow = if added > 999 {
+            "最新 999+".to_string()
+        } else if added > 0 {
+            format!("最新 +{added}")
+        } else if reading {
+            "↓ 最新".into()
+        } else {
+            "暂停".into()
+        };
+        if button(
+            ui,
+            R::new(actions + 79., y, 106., 35.),
+            &follow,
+            if reading { 4 } else { 2 },
+        ) {
+            log.toggle_follow();
+            self.editor.focus("");
+        }
+        if icon_btn(ui, R::new(end - 42., y + 1., 42., 33.), "more") {
+            log.more ^= true;
+            self.chrome.levels = false;
+        }
+        let mut top = y + 46.;
+        if self.chrome.levels {
+            let narrow = r.w < 692.;
+            let level_width = if narrow { r.w } else { r.w - 174. };
+            if crate::filters::levels(ui, R::new(x, top, level_width, 30.), &mut log.filter) {
                 log.change_filter();
             }
-            y + 39.
-        } else {
-            y
-        };
+            if narrow {
+                top += 37.;
+            }
+            let anchor = if narrow { x } else { end - 164. };
+            if button(
+                ui,
+                R::new(anchor, top, 54., 30.),
+                ".*",
+                if log.regex { 4 } else { 0 },
+            ) {
+                log.regex ^= true;
+                log.change_filter();
+            }
+            if button(
+                ui,
+                R::new(anchor + 60., top, 104., 30.),
+                "仅匹配行",
+                if self.config.filter_only_matching {
+                    4
+                } else {
+                    0
+                },
+            ) {
+                self.config.filter_only_matching ^= true;
+                log.change_filter();
+                self.dirty = true;
+            }
+            top += 41.;
+        }
+        if log.more {
+            let width = ((r.w - 30.) / 6.).min(115.);
+            let start = end - 6. * width - 30.;
+            let cell = |i: f32| R::new(start + i * (width + 6.), top, width, 31.);
+            if btn(
+                ui,
+                cell(0.),
+                if self.config.plain_text {
+                    "自动排版"
+                } else {
+                    "切换原文"
+                },
+            ) {
+                self.config.plain_text ^= true;
+                self.dirty = true;
+                log.more = false;
+                return;
+            }
+            if btn(
+                ui,
+                cell(1.),
+                if log.timeline {
+                    "隐藏时间线"
+                } else {
+                    "显示时间线"
+                },
+            ) {
+                log.timeline ^= true;
+                log.hover.clear();
+                log.peek = None;
+                self.editor.focus("");
+                log.more = false;
+                return;
+            }
+            let copy = btn(ui, cell(2.), "复制本组");
+            if btn(ui, cell(3.), "暂存本组") || copy {
+                log.more = false;
+                let content = match log.group_text(if copy { 4 * 1024 * 1024 } else { 256 * 1024 })
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.notice(e.to_string());
+                        return;
+                    }
+                };
+                if copy {
+                    self.copy(content);
+                    return;
+                }
+                let command = log.title();
+                self.config.staging.insert(
+                    0,
+                    Entry {
+                        command,
+                        content,
+                        host: self.tabs[self.active].profile.name.clone(),
+                        time: Local::now().format("%m-%d %H:%M").to_string(),
+                        ..Default::default()
+                    },
+                );
+                self.config.staging.truncate(100);
+                self.save();
+                self.notice("已加入暂存区");
+                return;
+            }
+            if btn(ui, cell(4.), "查看归档") {
+                log.more = false;
+                self.open_tab_archive(false);
+                return;
+            }
+            if danger(ui, cell(5.), "清屏") {
+                log.reset();
+                return;
+            }
+            top += 42.;
+        }
         let only = self.config.filter_only_matching;
         let mut results = match log.results(only) {
             Ok(p) => p,
             Err(_) => {
                 text(
                     ui,
-                    R::new(x, y + 48., r.w, 30.),
+                    R::new(x, top, r.w, 30.),
                     "正则表达式无效",
                     14.,
                     ink(t, RED),
@@ -657,143 +699,33 @@ impl App {
             }
         };
         let visible = &results.rows;
-        let y = y + 44.;
-        let marked = !log.marks.is_empty();
-        let progress = log.ai.is_some();
-        if button(
-            ui,
-            R::new(x, y, 93., 32.),
-            if progress {
-                "停止美化"
-            } else {
-                "AI 美化"
-            },
-            4,
-        ) {
-            if progress {
-                log.ai = None;
-            } else if !self.config.ai_enabled {
-                self.page(Page::Settings);
-                self.notice("请先开启 DSH 美化，再返回该会话");
-                return;
-            } else {
-                match log.preview(visible) {
-                    Ok(lines) => {
-                        self.preview = Some(lines);
-                        self.preview_scroll = 0;
-                        self.editor.focus("ai");
-                    }
-                    Err(e) => self.notice(e.to_string()),
-                }
-                return;
-            }
-        }
-        if btn(ui, R::new(x + 100., y, 65., 32.), "暂存") {
-            let content = log
-                .source()
-                .into_iter()
-                .map(|l| l.1)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if content.is_empty() {
-                self.notice("没有可暂存的输出");
-                return;
-            }
-            if content.len() > 256 * 1024 {
-                self.notice("所选内容过长，请先导出");
-                return;
-            }
-            let command = log.title();
-            self.config.staging.insert(
-                0,
-                Entry {
-                    command,
-                    content,
-                    host: self.tabs[self.active].profile.name.clone(),
-                    time: Local::now().format("%m-%d %H:%M").to_string(),
-                    ..Entry::default()
-                },
-            );
-            self.config.staging.truncate(100);
-            self.save();
-            self.notice("已加入暂存区");
-            return;
-        }
-        if marked
-            && !self.config.plain_text
-            && btn(
-                ui,
-                R::new(x + 172., y, 74., 32.),
-                if log.styled { "关闭 AI" } else { "显示 AI" },
-            )
-        {
-            log.styled ^= true;
-        }
-        let left = if marked && !self.config.plain_text {
-            x + 254.
-        } else {
-            x + 178.
-        };
-        let mut status_x = left;
+        let left = search_end + 6.;
         if log.read.resume_filter.is_some() {
-            if btn(ui, R::new(left, y, 84., 32.), "恢复筛选") {
+            if btn(ui, R::new(left, y, 128., 35.), "恢复筛选") {
                 (log.query, log.filter) = log.read.resume_filter.take().unwrap();
                 log.follow();
                 self.editor.focus("filter");
                 return;
             }
-            status_x += 92.;
-        } else if !log.query.is_empty() || log.filter != 0 {
+        } else if filtered {
+            let count = results.hits.len();
             let pos = log
                 .read
                 .hit
                 .and_then(|id| results.hits.binary_search(&id).ok())
-                .map(|i| format!("{} / {}", i + 1, results.hits.len()))
-                .unwrap_or_else(|| format!("{} 行命中", results.hits.len()));
-            sub(ui, R::new(left, y, 88., 32.), &pos);
-            if results.hits.len() > 1 && end - left >= 350. {
-                if btn(ui, R::new(left + 87., y, 30., 32.), "↑") {
+                .map(|i| format!("{}/{count}", i + 1))
+                .unwrap_or_else(|| format!("{count} 行"));
+            sub(ui, R::new(left + 4., y, 71., 35.), &pos);
+            if count > 0 {
+                if ghost(ui, R::new(left + 74., y, 29., 35.), "↑") {
                     log.find_next(true);
                 }
-                if btn(ui, R::new(left + 121., y, 30., 32.), "↓") {
+                if ghost(ui, R::new(left + 103., y, 29., 35.), "↓") {
                     log.find_next(false);
                 }
             }
-            status_x += 161.;
         }
-        if log.read.top.is_some() && end - status_x >= 278. {
-            if button(ui, R::new(status_x, y, 78., 32.), "↓ 最新", 4) {
-                log.follow();
-                log.selected = None;
-                log.reveal = true;
-            }
-        } else if end - status_x >= 285. {
-            sub(
-                ui,
-                R::new(status_x, y, end - status_x - 200., 32.),
-                &format!("{} 行   ·   {}", visible.len(), log.title()),
-            );
-        }
-        if button(
-            ui,
-            R::new(end - 192., y, 72., 32.),
-            "时间线",
-            if log.timeline { 4 } else { 2 },
-        ) {
-            log.timeline ^= true;
-            log.hover.clear();
-            log.peek = None;
-            self.editor.focus("");
-        }
-        if ghost(ui, R::new(end - 119., y, 58., 32.), "归档") {
-            self.open_tab_archive(false);
-            return;
-        }
-        if ghost(ui, R::new(end - 60., y, 60., 32.), "清屏") {
-            log.reset();
-            return;
-        }
-        let mut area = R::new(x, y + 43., r.w, r.bottom() - y - 43.);
+        let mut area = R::new(x, top, r.w, r.bottom() - top);
         let mut tooltip = None;
         if log.timeline && r.w >= 500. {
             let width = (r.w * 0.24).clamp(166., 242.);
@@ -824,7 +756,7 @@ impl App {
             // Restore the command's full geometry before anchoring the viewport.
             results = log.results(only).expect("the same or a cleared filter");
         }
-        let visible = &results.rows;
+        let visible = log.visible_while_paused(&results.rows);
         let pattern = &results.pattern;
         let end = area.right();
         let fs = self.config.font_size as f32;
@@ -864,8 +796,10 @@ impl App {
             sub(
                 ui,
                 R::new(x, area.y + 12., area.w, 36.),
-                if log.rows.is_empty() {
-                    "还没有完整输出行。交互式输入请切换到「终端」。"
+                if log.read.paused.is_some() {
+                    "已暂停显示新输出"
+                } else if log.rows.is_empty() {
+                    "等待输出"
                 } else {
                     "没有匹配的日志。"
                 },
@@ -876,37 +810,24 @@ impl App {
         for (j, &i) in visible.iter().skip(first).take(cap).enumerate() {
             let row = &log.rows[i];
             let a = R::new(x, area.y + j as f32 * h, area.w - 8., h);
-            let style = log
-                .marks
-                .get(&row.id)
-                .copied()
-                .filter(|_| log.styled && !self.config.plain_text);
             use crate::rich::{Kind, Render};
-            let kind = match style {
-                Some(Style::Code) => Kind::Code,
-                Some(Style::Row) => Kind::Pair,
-                Some(Style::Title) => Kind::Heading,
-                None if !self.config.plain_text => row.kind,
-                _ => Kind::Plain,
+            let kind = if self.config.plain_text {
+                Kind::Plain
+            } else {
+                row.kind
             };
             let color = ink(
                 t,
-                match style {
-                    Some(Style::Error) => RED,
-                    Some(Style::Warn) => GOLD,
-                    Some(Style::Ok) => 0x9bb8ac,
-                    Some(Style::Code | Style::Title) => BLUE,
-                    _ => [
-                        if self.config.light { 0xa4b7ce } else { t.muted },
-                        GOLD,
-                        RED,
-                        BLUE,
-                        0xa2a9bb,
-                    ][row.level],
-                },
+                [
+                    if self.config.light { 0x9aadc4 } else { t.muted },
+                    GOLD,
+                    RED,
+                    BLUE,
+                    0xa2a9bb,
+                ][row.level],
             );
             let selected = log.selected == Some(row.unit);
-            let hit = log.read.hit == Some(row.id);
+            let hit = log.read.hit == Some(row.id) || log.read.issue == Some(row.id);
             if row.heading {
                 let folded =
                     log.folded.contains(&row.unit) && log.query.is_empty() && log.filter == 0;
@@ -968,82 +889,82 @@ impl App {
                 }
                 continue;
             }
-            if icon_btn(ui, R::new(a.right() - 26., a.y + 1., 26., h - 2.), "arrow") {
+            if ui.clickable(R::new(a.right() - 26., a.y, 26., h), |p, hover, _| {
+                if hover || a.contains(self.editor.mouse) {
+                    icon(
+                        p,
+                        "arrow",
+                        a.right() - 13.,
+                        a.cy(),
+                        if hover { t.accent } else { t.muted },
+                    );
+                }
+            }) {
                 self.chrome.inspect = Some((row.text.clone(), kind, 0));
             }
+            let prev = (j > 0).then(|| &log.rows[visible[first + j - 1]]);
+            let same_time =
+                prev.is_some_and(|old| old.lane == row.lane && old.timestamp == row.timestamp);
+            let repeated = prev.is_some_and(|old| {
+                !old.heading
+                    && old.unit == row.unit
+                    && old.lane == row.lane
+                    && old.level == row.level
+                    && (self.config.plain_text || old.kind == row.kind)
+            });
             let body = R::new(x + 143., a.y, a.w - 174., h);
             let click = ui.clickable(R::new(a.x, a.y, a.w - 27., a.h), |p, hover, _| {
-                if hover || style.is_some() || selected || hit {
+                if hover || selected || hit {
                     let c = if hit {
-                        mix(t.background, ink(t, GOLD), 0.16)
+                        mix(t.background, ink(t, GOLD), 0.22)
                     } else if hover {
                         t.soft
-                    } else if selected {
-                        mix(t.background, t.accent, 0.07)
                     } else {
-                        mix(
-                            t.background,
-                            color,
-                            if style == Some(Style::Title) {
-                                0.10
-                            } else {
-                                0.055
-                            },
-                        )
+                        mix(t.background, t.accent, 0.07)
                     };
-                    p.rounded(a, 3., c);
+                    p.rounded(R::new(a.x, a.y, a.w - 27., a.h), 3., c);
                 }
-                if selected || style.is_some() {
+                if selected || hit {
                     p.rounded(
                         R::new(x, a.y, 2.5, h),
                         0.,
-                        if selected { t.accent } else { color },
+                        if hit { ink(t, GOLD) } else { t.accent },
                     );
                 }
-                p.text(
-                    R::new(x + 8., a.y, 70., h),
-                    &crate::filters::clock(row),
-                    Text::new(11.5, t.muted),
-                );
-                let tag = match style {
-                    Some(Style::Ok) => "OK",
-                    Some(Style::Title) => "TITLE",
-                    Some(Style::Code) => "CODE",
-                    Some(Style::Error) => "ERROR",
-                    Some(Style::Warn) => "WARN",
-                    _ if row.level == 0 => kind.badge().unwrap_or(LEVELS[0]),
-                    _ => LEVELS[row.level],
-                };
-                badge(
-                    p,
-                    R::new(x + 78., a.cy() - 9., 53., 18.),
-                    tag,
-                    if row.level == 0 && kind.badge().is_some() {
-                        kind.color(t)
-                    } else {
-                        color
-                    },
-                    t.background,
-                );
-                let fg = if matches!(
-                    style,
-                    Some(Style::Title | Style::Error | Style::Warn | Style::Ok)
-                ) {
-                    color
-                } else {
-                    t.text
-                };
-                if style.is_some() && kind == Kind::Plain {
-                    matched_text(p, body, &row.text, Text::new(fs, fg), pattern.as_ref(), t);
-                } else {
-                    Render {
-                        mono: &mut self.mono,
-                        theme: t,
-                        size: fs,
-                        search: pattern.as_ref(),
-                    }
-                    .draw(p, body, &row.text, kind);
+                let highlight =
+                    hover || hit || a.contains(self.editor.mouse) || matches!(row.level, 1 | 2);
+                if highlight || !same_time {
+                    p.text(
+                        R::new(x + 8., a.y, 70., h),
+                        &crate::filters::clock(row),
+                        Text::new(11.5, t.muted),
+                    );
                 }
+                if highlight || !repeated {
+                    let tag = if row.level == 0 {
+                        kind.badge().unwrap_or(LEVELS[0])
+                    } else {
+                        LEVELS[row.level]
+                    };
+                    badge(
+                        p,
+                        R::new(x + 78., a.cy() - 9., 53., 18.),
+                        tag,
+                        if row.level == 0 && kind.badge().is_some() {
+                            kind.color(t)
+                        } else {
+                            color
+                        },
+                        t.background,
+                    );
+                }
+                Render {
+                    mono: &mut self.mono,
+                    theme: t,
+                    size: fs,
+                    search: pattern.as_ref(),
+                }
+                .draw(p, body, &row.text, kind);
             });
             if click {
                 log.peek = None;

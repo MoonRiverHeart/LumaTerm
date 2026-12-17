@@ -9,25 +9,25 @@ pub const GOLD: Color = 0xc7b292;
 pub fn palette(variant: usize) -> Theme {
     if variant == 0 {
         Theme {
-            background: 0x101721,
+            background: 0x0e141d,
             surface: 0x171f2c,
-            soft: 0x212e40,
-            border: 0x2e4056,
-            text: 0xe5eefb,
-            muted: 0x9cacc1,
-            accent: 0x75bafa,
+            soft: 0x243347,
+            border: 0x384d65,
+            text: 0xedf4ff,
+            muted: 0xaabbd0,
+            accent: 0x82c3ff,
             hover: 0x94cbff,
             pressed: 0x5da4e8,
         }
     } else if variant == 2 {
         Theme {
-            background: 0x141425,
+            background: 0x111120,
             surface: 0x1c1d35,
             soft: 0x292943,
-            border: 0x3c3e60,
+            border: 0x4b4d74,
             text: 0xeeeaff,
-            muted: 0xaaaac9,
-            accent: 0xb69aff,
+            muted: 0xbabbd8,
+            accent: 0xc3acff,
             hover: 0xcebaff,
             pressed: 0xa387ef,
         }
@@ -36,21 +36,21 @@ pub fn palette(variant: usize) -> Theme {
             background: 0xf5f6f8,
             surface: 0xffffff,
             soft: 0xeef2f6,
-            border: 0xdbe2e9,
+            border: 0xcbd4dd,
             text: 0x262c34,
-            muted: 0x626d7b,
-            accent: 0x536b88,
+            muted: 0x505d70,
+            accent: 0x415f83,
             hover: 0x475f7d,
             pressed: 0x3b536f,
         }
     } else {
         Theme {
-            background: 0x16181c,
+            background: 0x131519,
             surface: 0x1e2126,
             soft: 0x292d34,
-            border: 0x343942,
-            text: 0xe0e4ea,
-            muted: 0x9ba3b0,
+            border: 0x404752,
+            text: 0xedf0f5,
+            muted: 0xa9b2bf,
             accent: ACCENT,
             hover: 0xb9c9db,
             pressed: 0x8fa4be,
@@ -61,7 +61,7 @@ pub fn ink(t: Theme, c: Color) -> Color {
     if c == ACCENT || c == BLUE {
         return t.accent;
     }
-    if t.background != 0x16181c && t.background != 0xf5f6f8 {
+    if t.background != 0x131519 && t.background != 0xf5f6f8 {
         return match c {
             RED => 0xff9195,
             GOLD => 0xf2bf79,
@@ -164,6 +164,23 @@ pub fn icon(p: &mut Painter, name: &str, x: f32, y: f32, c: Color) {
         }
     };
     match name {
+        "expand" => {
+            line(p, &[(-7., -1.), (-7., -7.), (-1., -7.)]);
+            line(p, &[(1., -7.), (7., -7.), (7., -1.)]);
+            line(p, &[(-7., 1.), (-7., 7.), (-1., 7.)]);
+            line(p, &[(1., 7.), (7., 7.), (7., 1.)]);
+        }
+        "more" => {
+            for dx in [-6., 0., 6.] {
+                p.circle(x + dx, y, 1.85, c);
+            }
+        }
+        "paste" => {
+            frame(p, -7., -7., 14., 16., 2.);
+            frame(p, -3.5, -9., 7., 4., 1.5);
+            line(p, &[(-3., 0.), (3., 0.)]);
+            line(p, &[(-3., 4.), (1., 4.)]);
+        }
         "search" => {
             frame(p, -7., -7., 11., 11., 5.5);
             line(p, &[(3., 3.), (8., 8.)]);

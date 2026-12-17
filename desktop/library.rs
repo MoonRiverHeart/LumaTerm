@@ -303,62 +303,37 @@ impl App {
             }
         }
         if ui.at(R::new(left, y + 158., w, 32.), |ui| {
-            ui.switch("记录命令栏历史", &mut cfg.history_enabled)
+            ui.switch("命令历史", &mut cfg.history_enabled)
         }) {
             self.dirty = true;
         }
-        if ui.at(R::new(right - w, y + 158., w, 32.), |ui| {
-            ui.switch("启用 DSH 美化", &mut cfg.ai_enabled)
-        }) {
-            self.dirty = true;
-        }
-        rule(ui, R::new(left, y + 209., r.w, 1.));
-        if btn(ui, R::new(left, y + 222., 123., 36.), "导入背景图") {
-            let result = self.wallpaper();
-            self.check(result);
-            return;
-        }
-        if cfg.wallpaper.is_some() && ghost(ui, R::new(left + 130., y + 222., 78., 36.), "移除") {
-            cfg.wallpaper = None;
-            self.chrome.wall = None;
-            self.dirty = true;
-        }
-        if btn(ui, R::new(right - 122., y + 222., 122., 36.), "使用引导") {
-            self.chrome.welcome = true;
-        }
-        sub(ui, R::new(left, y + 275., w, 24.), "DSH 可执行文件");
-        self.editor.field(
-            ui,
-            "dsh",
-            R::new(left, y + 303., r.w - 194., 37.),
-            &cfg.dsh,
-            "dsh",
-        );
-        sub(
-            ui,
-            R::new(right - 174., y + 275., 174., 24.),
-            "超时秒数  ·  20–900",
-        );
-        self.editor.field(
-            ui,
-            "timeout",
-            R::new(right - 174., y + 303., 174., 37.),
-            &self.timeout,
-            "300",
-        );
-        rule(ui, R::new(left, y + 360., r.w, 1.));
-        sub(ui, R::new(left, y + 375., w, 34.), "新终端回滚行数");
         let mut size = usize::from(cfg.long_scrollback);
-        if ui.at(R::new(right - 208., y + 375., 208., 34.), |ui| {
+        sub(ui, R::new(right - w, y + 158., w - 170., 32.), "回滚行数");
+        if ui.at(R::new(right - 166., y + 158., 166., 34.), |ui| {
             ui.segmented(&["1,000", "3,000"], &mut size)
         }) {
             cfg.long_scrollback = size == 1;
             self.dirty = true;
         }
-        if btn(ui, R::new(left, y + 434., 110., 38.), "导入配置") {
+        rule(ui, R::new(left, y + 209., r.w, 1.));
+        if btn(ui, R::new(left, y + 235., 123., 36.), "导入背景图") {
+            let result = self.wallpaper();
+            self.check(result);
+            return;
+        }
+        if cfg.wallpaper.is_some() && ghost(ui, R::new(left + 130., y + 235., 78., 36.), "移除") {
+            cfg.wallpaper = None;
+            self.chrome.wall = None;
+            self.dirty = true;
+        }
+        if btn(ui, R::new(right - 122., y + 235., 122., 36.), "使用引导") {
+            self.chrome.welcome = true;
+        }
+        rule(ui, R::new(left, y + 298., r.w, 1.));
+        if btn(ui, R::new(left, y + 325., 110., 38.), "导入配置") {
             self.confirm = Some(Confirm::Import);
         }
-        if btn(ui, R::new(left + 120., y + 434., 110., 38.), "导出配置")
+        if btn(ui, R::new(left + 120., y + 325., 110., 38.), "导出配置")
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("LumaTerm.json")
                 .save_file()
@@ -368,7 +343,7 @@ impl App {
         }
         if danger(
             ui,
-            R::new(right - 122., y + 434., 122., 38.),
+            R::new(right - 122., y + 325., 122., 38.),
             "清除已存密码",
         ) {
             self.confirm = Some(Confirm::Forget);

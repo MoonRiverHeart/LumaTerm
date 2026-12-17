@@ -125,6 +125,8 @@ pub struct Archive {
     pub to: String,
     pub path: PathBuf,
     pub expanded: bool,
+    pub actions: bool,
+    usage_cache: Option<(std::time::Instant, u64)>,
     pub pattern: Option<regex::Regex>,
     pub next: Option<Id>,
     pub trail: Vec<Id>,
@@ -204,7 +206,7 @@ fn store(db: &mut Connection, id: Id, batch: Batch) -> Result<()> {
     for line in batch.rows {
         insert.execute(params![
             id,
-            format!("{} {}", line.day, line.time),
+            line.timestamp.as_ref(),
             line.heading,
             line.level as i64,
             line.text,
@@ -452,7 +454,7 @@ impl Archive {
                 };
             }
         };
-        let (tx, actions) = mpsc::sync_channel(16);
+        let (tx, actions) = mpsc::sync_channel(8);
         let (responses, rx) = mpsc::channel();
         let send = move |result| {
             let _ = responses.send(result);
@@ -578,6 +580,8 @@ impl Archive {
         self.from.clear();
         self.to.clear();
         self.expanded = false;
+        self.actions = false;
+        self.usage_cache = None;
         self.query = Query {
             session: id,
             headings,
@@ -656,7 +660,17 @@ impl Archive {
         }
         self.list();
     }
-    pub fn usage(&self) -> u64 {
+    pub fn usage(&mut self) -> u64 {
+        if let Some((at, size)) = self.usage_cache
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return size;
+        }
+        let bytes = self.measure_usage();
+        self.usage_cache = Some((std::time::Instant::now(), bytes));
+        bytes
+    }
+    fn measure_usage(&self) -> u64 {
         if self.path.as_os_str().is_empty() {
             return 0;
         }
@@ -717,6 +731,7 @@ impl Archive {
                 }
                 Response::Page(g, result) if g == self.generation.load(Ordering::Relaxed) => {
                     self.busy = false;
+                    self.usage_cache = None;
                     match result {
                         Err(e) => return Some(e.to_string()),
                         Ok(mut rows) => {
@@ -959,8 +974,7 @@ mod tests {
         }
         let mut batch = Batch::default();
         for (idx, mut line) in t.log.rows.into_iter().enumerate() {
-            line.day = "2026-12-17".into();
-            line.time = format!("10:0{idx}:00");
+            line.timestamp = format!("2026-12-17 10:0{idx}:00").into();
             batch.rows.push(line);
         }
         store(&mut db, 1, batch).unwrap();

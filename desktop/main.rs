@@ -1,6 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
-mod ai;
 mod app;
 mod archive;
 mod chrome;
@@ -11,6 +10,8 @@ mod lanes;
 mod library;
 mod mono;
 mod motion;
+#[cfg(test)]
+mod perf;
 mod reading;
 mod recordings;
 mod rich;
@@ -43,6 +44,8 @@ struct Display {
     surface: Surface<Rc<Window>, Rc<Window>>,
     pix: Option<Pixmap>,
     ime: bool,
+    occluded: bool,
+    cursor: Option<[f32; 4]>,
 }
 struct Desktop {
     app: App,
@@ -95,27 +98,19 @@ impl Desktop {
             display.pix = Some(Pixmap::new(size.width, size.height).ok_or("窗口尺寸无效")?);
         }
         let pix = display.pix.as_mut().unwrap();
-        self.app.chrome.zoomed = w.is_maximized();
+
         let scale = w.scale_factor() as f32;
+        self.app.poll();
         let previous = self.app.view_id();
-        let backdrop = |p: &Pixmap| {
-            let mut bg = p.clone();
-            for px in bg.data_mut().as_chunks_mut::<4>().0 {
-                for c in &mut px[..3] {
-                    *c = (*c as u16 * 108 / 255) as u8;
-                }
-            }
-            bg
-        };
         if self.app.overlay() && self.app.chrome.snapshot.is_none() {
-            self.app.chrome.snapshot = Some(backdrop(pix));
+            self.app.chrome.snapshot = backdrop(pix);
         }
         let mut again = self.ui.render(pix, scale, |ui| self.app.view(ui));
         // Click handlers may replace the current view half way through a frame.
         // Commit the next complete layout before presenting to the window.
         if again || previous != self.app.view_id() {
             if self.app.overlay() && self.app.chrome.snapshot.is_none() {
-                self.app.chrome.snapshot = Some(backdrop(pix));
+                self.app.chrome.snapshot = backdrop(pix);
             }
             again = self.ui.render(pix, scale, |ui| self.app.view(ui));
         }
@@ -129,19 +124,22 @@ impl Desktop {
             }
         }
         let mut frame = display.surface.buffer_mut()?;
-        for (dst, p) in frame.iter_mut().zip(pix.pixels()) {
-            *dst = u32::from_be_bytes([0, p.red(), p.green(), p.blue()]);
-        }
+        copy_pixels(&mut frame, pix);
         w.pre_present_notify();
         frame.present()?;
         let ime = self.app.raw() || !self.app.editor.focus.is_empty();
         if display.ime != ime {
             w.set_ime_allowed(ime);
             display.ime = ime;
+            display.cursor = None;
         }
         if ime {
             let r = self.app.editor.ime_pos;
-            w.set_ime_cursor_area(LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
+            let pos = [r.x, r.y, r.w, r.h];
+            if display.cursor != Some(pos) {
+                w.set_ime_cursor_area(LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
+                display.cursor = Some(pos);
+            }
         }
         if self.app.quit {
             events.exit();
@@ -273,10 +271,21 @@ impl Desktop {
         }
         if let Key::Named(name) = key {
             use NamedKey::*;
+            if *name == F8
+                && app.page == Page::Session
+                && !app.overlay()
+                && app.tabs[app.active].mode == Mode::Logs
+                && !app.tabs[app.active].log.expanded
+            {
+                app.editor.focus("");
+                if !app.tabs[app.active].log.problem(shift) {
+                    app.notice("实时区没有告警或错误");
+                }
+                return Ok(());
+            }
             if app.page == Page::Session
                 && !app.switcher.open
                 && app.confirm.is_none()
-                && app.preview.is_none()
                 && app.tabs[app.active].mode == Mode::Logs
                 && (*name == F3 || (*name == Enter && shift && app.editor.focus == "filter"))
             {
@@ -464,9 +473,15 @@ impl Desktop {
                 let result = self.key(&event.logical_key, event.text.as_deref());
                 self.app.check(result);
             }
-            WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Occluded(false) => {}
+            WindowEvent::Resized(_) => self.app.chrome.zoomed = win.is_maximized(),
+            WindowEvent::Occluded(value) => {
+                self.display.as_mut().unwrap().occluded = value;
+                if value {
+                    self.app.poll();
+                    return Ok(());
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {}
             _ => return Ok(()),
         }
         win.request_redraw();
@@ -487,6 +502,8 @@ impl Desktop {
             surface,
             pix: None,
             ime: false,
+            occluded: false,
+            cursor: None,
         });
         Ok(())
     }
@@ -502,7 +519,12 @@ impl ApplicationHandler<()> for Desktop {
     }
     fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
         if let Some(display) = &self.display {
-            display.win.request_redraw();
+            if display.occluded {
+                self.app.poll();
+                self.app.flush();
+            } else {
+                display.win.request_redraw();
+            }
         }
     }
     fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
@@ -517,4 +539,39 @@ impl ApplicationHandler<()> for Desktop {
             events.exit();
         }
     }
+}
+
+fn copy_pixels(frame: &mut [u32], pix: &Pixmap) {
+    for (dst, p) in frame.iter_mut().zip(pix.data().as_chunks::<4>().0) {
+        *dst = u32::from_be_bytes(*p) >> 8;
+    }
+}
+
+// A dimmed modal only needs a low-resolution background. On a 4K display
+// keep this under four MiB instead of retaining a second 32 MiB surface.
+fn backdrop(pix: &Pixmap) -> Option<Pixmap> {
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    let step = (((w * h) as f64 / 1_048_576.).sqrt().ceil() as usize).max(1);
+    let width = w.div_ceil(step);
+    let mut image = Pixmap::new(width as u32, h.div_ceil(step) as u32)?;
+    let source = pix.data().as_chunks::<4>().0;
+    for (row, pixels) in image
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_mut(width)
+        .enumerate()
+    {
+        let start = row * step * w;
+        for (to, from) in pixels
+            .iter_mut()
+            .zip(source[start..start + w].iter().step_by(step))
+        {
+            for i in 0..3 {
+                to[i] = (u16::from(from[i]) * 108 / 255) as u8;
+            }
+            to[3] = 255;
+        }
+    }
+    Some(image)
 }

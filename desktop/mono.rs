@@ -55,7 +55,10 @@ impl Mono {
             let width = (r.w * scale).round().max(1.) as u32;
             let height = (r.h * scale).round().max(1.) as u32;
             let metrics = (width, height, (size * scale * 4.).round() as u32);
-            if metrics != self.metrics || self.cache.len() > 2048 {
+            // Bound physical pixel storage at high DPI as well as entry count.
+            let bytes = (width as usize * height as usize * 4).max(1);
+            let capacity = (1536 * 1024 / bytes).clamp(64, 2048);
+            if metrics != self.metrics || self.cache.len() > capacity {
                 self.metrics = metrics;
                 self.cache.clear();
             }

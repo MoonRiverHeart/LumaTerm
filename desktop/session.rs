@@ -42,6 +42,31 @@ pub struct Link {
     pub tx: SyncSender<Input>,
     pub rx: Receiver<Event>,
     closed: Arc<AtomicBool>,
+    notifier: Arc<Notifier>,
+}
+struct Notifier {
+    pending: AtomicBool,
+    wake: Option<winit::event_loop::EventLoopProxy<()>>,
+}
+impl Notifier {
+    fn schedule(&self) {
+        if let Some(w) = &self.wake
+            && !self.pending.swap(true, Ordering::AcqRel)
+        {
+            let _ = w.send_event(());
+        }
+    }
+}
+pub const CAPACITY: usize = 32;
+impl Link {
+    // Re-arm before draining. Any send after this point schedules another
+    // wake, even when it arrives between the final read and the next sleep.
+    pub fn arm(&self) {
+        self.notifier.pending.store(false, Ordering::Release);
+    }
+    pub fn schedule(&self) {
+        self.notifier.schedule();
+    }
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -52,7 +77,7 @@ impl Drop for Link {
 pub struct Sink {
     tx: SyncSender<Event>,
     closed: Arc<AtomicBool>,
-    wake: Option<winit::event_loop::EventLoopProxy<()>>,
+    notifier: Arc<Notifier>,
 }
 impl Sink {
     pub fn closed(&self) -> bool {
@@ -62,9 +87,7 @@ impl Sink {
         self.tx
             .send(event)
             .map_err(|_| anyhow::anyhow!("会话已关闭"))?;
-        if let Some(w) = &self.wake {
-            let _ = w.send_event(());
-        }
+        self.notifier.schedule();
         Ok(())
     }
 }
@@ -76,12 +99,16 @@ pub fn start(
     wake: Option<winit::event_loop::EventLoopProxy<()>>,
 ) -> Link {
     let (tx, commands) = mpsc::sync_channel(256);
-    let (output, rx) = mpsc::sync_channel(32);
+    let (output, rx) = mpsc::sync_channel(CAPACITY);
+    let notifier = Arc::new(Notifier {
+        pending: AtomicBool::new(false),
+        wake,
+    });
     let closed = Arc::new(AtomicBool::new(false));
     let sink = Sink {
         tx: output,
-        wake,
         closed: closed.clone(),
+        notifier: notifier.clone(),
     };
     thread::spawn(move || {
         let result = match profile.protocol {
@@ -94,7 +121,12 @@ pub fn start(
             Err(e) => format!("{e:#}"),
         }));
     });
-    Link { tx, rx, closed }
+    Link {
+        tx,
+        rx,
+        closed,
+        notifier,
+    }
 }
 
 fn pty((cols, rows): Size) -> PtySize {

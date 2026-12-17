@@ -64,13 +64,9 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     pub confirm: Option<Confirm>,
     pub quit: bool,
-    pub preview: Option<Vec<(u64, String)>>,
-    pub preview_scroll: usize,
-    pub preference: String,
     pub grid: R,
     pub selecting: bool,
     pub key_port: String,
-    pub timeout: String,
     pub detail: Option<usize>,
     pub detail_scroll: usize,
     pub pin_history: bool,
@@ -97,7 +93,6 @@ impl App {
                 .unwrap_or_default(),
             mono: Default::default(),
             key_port: config.default_port.to_string(),
-            timeout: config.ai_timeout.to_string(),
             config,
             path,
             wake,
@@ -115,9 +110,6 @@ impl App {
             toast: None,
             confirm: None,
             quit: false,
-            preview: None,
-            preview_scroll: 0,
-            preference: String::new(),
             grid: R::default(),
             selecting: false,
             detail: None,
@@ -200,7 +192,6 @@ impl App {
         self.scroll = 0;
         self.detail = None;
         self.show_template = false;
-        self.preview = None;
         self.grid = R::default();
         self.selecting = false;
         self.confirm = None;
@@ -359,7 +350,6 @@ impl App {
             }
         }
         self.editor.focus("");
-        self.preview = None;
     }
     pub fn confirm(&mut self, action: Confirm) -> Result<()> {
         self.confirm = None;
@@ -422,7 +412,6 @@ impl App {
                     let bytes = std::fs::read(path)?;
                     let mut next = Config {
                         fingerprints: self.config.fingerprints.clone(),
-                        dsh: self.config.dsh.clone(),
                         ..Config::default()
                     };
                     next.import(&bytes)?;
@@ -435,7 +424,6 @@ impl App {
                     next.wallpaper = self.config.wallpaper.clone();
                     self.config = next;
                     self.key_port = self.config.default_port.to_string();
-                    self.timeout = self.config.ai_timeout.to_string();
                     self.page(Page::Home);
                     self.notice("已导入个人配置");
                 }
@@ -499,7 +487,6 @@ impl App {
         tab.mode = mode;
         tab.log.expanded = false;
         self.editor.focus("");
-        self.preview = None;
         self.grid = R::default();
         if mode == Mode::Files && !tab.files.started {
             tab.files.started = true;
@@ -634,10 +621,14 @@ impl App {
         }
         if self.page == Page::Session
             && self.tabs[self.active].mode == Mode::Logs
-            && self.preview.is_none()
             && self.editor.focus.is_empty()
         {
             let log = &mut self.tabs[self.active].log;
+            if key == "\x1b" && (log.more || self.chrome.levels) {
+                log.more = false;
+                self.chrome.levels = false;
+                return Ok(());
+            }
             if log.navigate(key) {
                 return Ok(());
             }
@@ -646,15 +637,15 @@ impl App {
             }
         }
         if key == "\x1b" {
-            if self.page == Page::Recordings && self.archive.detail.is_some() {
+            if self.page == Page::Recordings && self.archive.actions {
+                self.archive.actions = false;
+            } else if self.page == Page::Recordings && self.archive.detail.is_some() {
                 self.archive.detail = None;
             } else if self.page == Page::Recordings
                 && self.archive.query.session.is_some()
                 && self.editor.focus.is_empty()
             {
                 self.archive.list();
-            } else if self.preview.is_some() {
-                self.preview = None;
             } else if self.show_template {
                 self.show_template = false;
             } else if self.detail.is_some() {
@@ -720,7 +711,6 @@ impl App {
                 (Page::Form, _) => self.submit(true)?,
                 (Page::Session, "filter") => self.tabs[self.active].log.find_next(false),
                 (Page::Session, "draft") => self.execute(&self.tabs[self.active].draft.clone())?,
-                (Page::Session, "ai") => self.start_ai()?,
                 (Page::Commands, _) if self.show_template => self.template_save()?,
                 _ => self.editor.focus(""),
             }
@@ -747,13 +737,10 @@ impl App {
             "cmd" => &mut self.template.command,
             "category" => &mut self.template.group,
             "default_port" => &mut self.key_port,
-            "timeout" => &mut self.timeout,
-            "dsh" => &mut self.config.dsh,
             "pin" => {
                 self.history_scroll = 0;
                 &mut self.history_query
             }
-            "ai" => &mut self.preference,
             "draft" => {
                 let tab = &mut self.tabs[self.active];
                 tab.suggest = None;
@@ -775,33 +762,8 @@ impl App {
         self.editor.edit(target, key);
         if self.page == Page::Settings {
             self.config.default_port = self.key_port.parse().unwrap_or(22);
-            self.config.ai_timeout = self.timeout.parse::<u64>().unwrap_or(300).clamp(20, 900);
             self.save();
         }
-        Ok(())
-    }
-    pub fn start_ai(&mut self) -> Result<()> {
-        ensure!(self.config.ai_enabled, "请先在设置中启用 DSH");
-        let log = &mut self.tabs[self.active].log;
-        let lines = self
-            .preview
-            .as_ref()
-            .context("请先预览要发送的输出")?
-            .clone();
-        ensure!(
-            lines.iter().all(|(id, _)| log.contains(*id)),
-            "日志已滚出缓冲，请重新选择"
-        );
-        self.config.plain_text = false;
-        log.ai = Some(crate::ai::start(
-            self.config.dsh.clone(),
-            self.config.ai_timeout,
-            &self.preference,
-            lines,
-            self.wake.clone(),
-        )?);
-        self.editor.focus("");
-        self.preview = None;
         Ok(())
     }
 }
@@ -822,7 +784,7 @@ mod tests {
         let mut ui = Context::default();
         let mut image = Pixmap::new(1180, 768).unwrap();
         ui.render(&mut image, 1., |ui| app.view(ui));
-        for e in [Event::Move(390., 196.), Event::Down, Event::Up] {
+        for e in [Event::Move(390., 169.), Event::Down, Event::Up] {
             ui.event(e);
         }
         for _ in 0..2 {

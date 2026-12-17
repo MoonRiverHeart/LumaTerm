@@ -40,7 +40,6 @@ fn describe(p: &Profile) -> String {
 impl App {
     pub fn remember_draft(&mut self) {
         if self.page == Page::Session
-            && self.preview.is_none()
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
             tab.draft_cursor =

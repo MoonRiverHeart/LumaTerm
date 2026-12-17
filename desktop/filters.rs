@@ -6,18 +6,11 @@ use anyhow::{Result, bail, ensure};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use regex::{Regex, RegexBuilder};
 
-pub fn clock(row: &Line) -> String {
+pub fn clock(row: &Line) -> std::borrow::Cow<'_, str> {
     if row.lane > 1 {
-        format!("{} · {}", row.lane, &row.time[..5])
+        format!("T{} · {}", row.lane, &row.time()[..5]).into()
     } else {
-        row.time.clone()
-    }
-}
-pub fn label(bits: usize) -> String {
-    match bits.count_ones() {
-        0 => "全部级别  ▾".into(),
-        1 => format!("{}  ▾", LEVELS[bits.trailing_zeros() as usize]),
-        n => format!("已选 {n} 级  ▾"),
+        row.time().into()
     }
 }
 pub fn levels(ui: &mut luma_ui::Ui, r: R, bits: &mut usize) -> bool {

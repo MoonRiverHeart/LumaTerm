@@ -51,3 +51,16 @@ strip = true
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
+
+# Favor throughput in the render and VT hot paths, keep cold dependencies compact.
+[profile.release.package.lumaterm]
+opt-level = 3
+
+[profile.release.package.vt100]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.luma-ui]
+opt-level = 3

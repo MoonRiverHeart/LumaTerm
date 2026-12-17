@@ -38,6 +38,7 @@ pub struct Tip {
 impl Journal {
     pub fn navigate(&mut self, key: &str) -> bool {
         match key {
+            " " => self.toggle_follow(),
             "\x1b[5~" => self.read.page -= 1,
             "\x1b[6~" => self.read.page += 1,
             "\x1b[H" => self.read.top = self.rows.front().map(|r| r.id),
@@ -92,6 +93,8 @@ impl Journal {
         }
         self.peek = None;
         self.selected = Some(id);
+        self.read.issue = None;
+        self.read.paused = None;
         self.read.top = Some(id);
         self.read.hit = None;
         self.read.step = 0;
@@ -106,12 +109,17 @@ impl Journal {
         visible: &[usize],
     ) -> (bool, Option<Tip>) {
         let t = ui.theme;
-        let commands: Vec<_> = self.rows.iter().filter(|row| row.heading).collect();
-        let list = R::new(area.x + 9., area.y + 39., area.w - 14., area.h - 75.);
+        let commands = &self.headings;
+        let list = R::new(
+            area.x + 9.,
+            area.y + 39.,
+            area.w - 14.,
+            area.h - if self.peek.is_some() { 75. } else { 39. },
+        );
         let cap = (list.h / 51.) as usize;
         let current = self.peek.or(self.selected).unwrap_or(self.unit);
         if self.reveal {
-            if let Some(i) = commands.iter().position(|r| r.id == current) {
+            if let Ok(i) = commands.binary_search(&current) {
                 if i < self.timeline_scroll {
                     self.timeline_scroll = i;
                 } else if i >= self.timeline_scroll + cap {
@@ -121,13 +129,29 @@ impl Journal {
             self.reveal = false;
         }
         rule(ui, R::new(area.x, area.y, 1., area.h));
-        bold(
-            ui,
-            R::new(area.x + 20., area.y, area.w - 20., 27.),
-            &format!("时间线   {}", commands.len()),
-            13.,
-            t.muted,
-        );
+        let head = R::new(area.x + 14., area.y, area.w - 18., 29.);
+        if ui.clickable(head, |p, h, _| {
+            if h {
+                p.rounded(head, 6., t.soft);
+            }
+            p.text(
+                R::new(head.x + 6., head.y, head.w - 35., head.h),
+                &format!("时间线   {}", commands.len()),
+                Text::new(13., t.muted).bold(),
+            );
+            icon(
+                p,
+                "expand",
+                head.right() - 15.,
+                head.cy(),
+                if h { t.accent } else { t.muted },
+            );
+        }) {
+            self.expanded = true;
+            self.full_scroll = self.timeline_scroll;
+            self.hover.clear();
+            return (true, None);
+        }
         scroll(
             ui,
             list,
@@ -145,15 +169,21 @@ impl Journal {
         }
         let mut clicked = false;
         let mut hovered = None;
-        for (i, cmd) in commands
+        for (i, &id) in commands
             .iter()
             .skip(self.timeline_scroll)
             .take(cap)
             .enumerate()
         {
+            let Ok(pos) = self.rows.binary_search_by_key(&id, |r| r.id) else {
+                continue;
+            };
+            let cmd = &self.rows[pos];
             let row = R::new(list.x, list.y + i as f32 * 51., list.w - 6., 50.);
             let active = current == cmd.id;
-            let in_filter = visible.iter().any(|&idx| self.rows[idx].unit == cmd.id);
+            let in_filter = (self.query.is_empty() && self.filter == 0)
+                || visible.binary_search(&pos).is_ok()
+                || visible.iter().any(|&idx| self.rows[idx].unit == cmd.id);
             let dot = row.x + 12.;
             let center = row.y + 14.;
             let start = if i == 0 { center } else { row.y };
@@ -195,8 +225,8 @@ impl Journal {
                     &self
                         .markers
                         .get(&cmd.id)
-                        .map(|(f, s)| format!("{}  {}  {s}", symbol(*f), cmd.time))
-                        .unwrap_or_else(|| crate::filters::clock(cmd)),
+                        .map(|(f, s)| format!("{}  {}  {s}", symbol(*f), cmd.time()))
+                        .unwrap_or_else(|| crate::filters::clock(cmd).into_owned()),
                     Text::new(11.5, t.muted),
                 );
                 let color = if !in_filter {
@@ -216,26 +246,15 @@ impl Journal {
                 self.jump = Some(cmd.id);
             }
         }
-        if self.peek.is_some() {
-            if btn(
+        if self.peek.is_some()
+            && btn(
                 ui,
                 R::new(area.x + 19., area.bottom() - 31., area.w - 28., 30.),
                 "定位   ↵",
-            ) {
-                self.jump = self.peek;
-                clicked = true;
-            }
-        } else {
-            if btn(
-                ui,
-                R::new(area.x + 16., area.bottom() - 32., area.w - 22., 32.),
-                "展开时间线  ↗",
-            ) {
-                self.expanded = true;
-                self.full_scroll = self.timeline_scroll;
-                self.hover.clear();
-                return (true, None);
-            }
+            )
+        {
+            self.jump = self.peek;
+            clicked = true;
         }
         let wait = self
             .hover
@@ -275,7 +294,7 @@ impl Journal {
         sub(
             ui,
             R::new(a.x + 14., a.y + 9., w - 28., 22.),
-            &format!("{}    ·    {} 行输出", cmd.time, n),
+            &format!("{}    ·    {} 行输出", cmd.time(), n),
         );
         for (i, line) in lines.iter().enumerate() {
             text(
@@ -367,7 +386,7 @@ impl crate::app::App {
                     );
                     p.text(
                         R::new(x + 48., y + 7., 125., 25.),
-                        &format!("{}   T{}", c.time, c.lane),
+                        &format!("{}   T{}", c.time(), c.lane),
                         Text::new(13., t.muted),
                     );
                     p.text(
@@ -490,7 +509,7 @@ mod tests {
         log.record("one".into());
         log.command("second");
         log.record("two".into());
-        let visible = log.results(false).unwrap().rows;
+        let visible = log.results(false).unwrap().rows.clone();
         assert!(log.navigate("\x1b[A"));
         log.locate(&visible);
         assert_eq!(log.read.top, None);
@@ -551,7 +570,7 @@ mod tests {
         let mut ui = Context::default();
         let mut pixels = Pixmap::new(240, 360).unwrap();
         let area = R::new(0., 0., 240., 360.);
-        let visible = log.results(false).unwrap().rows;
+        let visible = log.results(false).unwrap().rows.clone();
         ui.render(&mut pixels, 1., |ui| {
             log.rail(ui, area, [0., 0.], &visible);
         });

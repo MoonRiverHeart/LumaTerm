@@ -168,9 +168,6 @@ pub struct Config {
     pub plain_text: bool,
     pub filter_only_matching: bool,
     pub fingerprints: BTreeMap<String, String>,
-    pub dsh: String,
-    pub ai_enabled: bool,
-    pub ai_timeout: u64,
     pub default_port: u16,
 }
 impl Default for Config {
@@ -194,9 +191,6 @@ impl Default for Config {
             plain_text: false,
             filter_only_matching: false,
             fingerprints: BTreeMap::new(),
-            dsh: "dsh".into(),
-            ai_enabled: false,
-            ai_timeout: 300,
             default_port: 22,
         }
     }
@@ -207,7 +201,6 @@ impl Config {
         self.sidebar = self.sidebar.min(2);
         self.font_size = self.font_size.clamp(11, 24);
         self.spacing = self.spacing.clamp(2, 14);
-        self.ai_timeout = self.ai_timeout.clamp(20, 900);
         if self.default_port == 0 {
             self.default_port = 22;
         }
@@ -238,7 +231,7 @@ impl Config {
             "无法识别个人配置"
         );
         // Process credentials, executable paths and trust decisions are local only.
-        for key in ["fingerprints", "dsh", "aiEnabled", "wallpaper", "guided"] {
+        for key in ["fingerprints", "wallpaper", "guided"] {
             obj.as_object_mut().unwrap().remove(key);
         }
         let mut next = Self::default();
@@ -279,7 +272,6 @@ impl Config {
         imported.normalize()?;
         imported.wallpaper = self.wallpaper.clone();
         imported.guided = true;
-        imported.dsh = self.dsh.clone();
         imported.fingerprints = self.fingerprints.clone();
         *self = imported;
         Ok(())
@@ -290,7 +282,7 @@ impl Config {
         let mut tmp = NamedTempFile::new_in(dir)?;
         let mut value = serde_json::to_value(self)?;
         if export {
-            for key in ["fingerprints", "dsh", "aiEnabled", "wallpaper", "guided"] {
+            for key in ["fingerprints", "wallpaper", "guided"] {
                 value.as_object_mut().unwrap().remove(key);
             }
             for p in value["connections"].as_array_mut().unwrap() {
@@ -309,13 +301,14 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
-    fn legacy_config_cannot_grant_trust_or_change_executable() {
+    fn legacy_config_cannot_grant_trust_or_restore_removed_settings() {
         let mut c = Config::default();
         c.import(br#"{"data":{"connections":[{"type":"SSH/SFTP","username":"dev","host":"h","port":0,"remember":true},{"type":"Telnet","host":"t"}],"dsh":"other","aiEnabled":true,"fingerprints":{"h":"forged"},"commands":[{"command":"ls","parentId":"1"}],"commandFolders":[{"id":"1","name":"demo"}]}}"#).unwrap();
         assert_eq!(c.connections[1].port, 23);
         assert_eq!(c.connections[0].port, 22);
-        assert!(!c.connections[0].remember && !c.ai_enabled && c.fingerprints.is_empty());
-        assert_eq!(c.dsh, "dsh");
+        assert!(!c.connections[0].remember && c.fingerprints.is_empty());
+        let config = serde_json::to_value(&c).unwrap();
+        assert!(config.get("dsh").is_none() && config.get("aiEnabled").is_none());
         assert_eq!(c.commands[0].group, "demo");
         assert!(c.import(br#"{"connections":[{"proxyId":"via"}]}"#).is_err());
         assert_eq!(c.connections.len(), 2);

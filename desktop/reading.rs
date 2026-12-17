@@ -3,7 +3,10 @@
 // the tail. Only explicit navigation should move a paused viewport.
 use crate::terminal::{Journal, Line};
 use regex::{Regex, RegexBuilder};
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    rc::Rc,
+};
 
 #[derive(Default)]
 pub struct Reading {
@@ -13,6 +16,18 @@ pub struct Reading {
     pub page: i32,
     pub resume_filter: Option<(String, usize)>,
     cache: Option<Search>,
+    snapshot: Option<Snapshot>,
+    pub paused: Option<u64>,
+    pub issue: Option<u64>,
+}
+struct Snapshot {
+    last: Option<u64>,
+    query: String,
+    regex: bool,
+    filter: usize,
+    only: bool,
+    folded: usize,
+    result: Rc<Results>,
 }
 struct Search {
     query: String,
@@ -82,6 +97,8 @@ impl Search {
 impl Journal {
     pub fn follow(&mut self) {
         self.read.top = None;
+        self.read.paused = None;
+        self.read.issue = None;
         self.read.hit = None;
         self.read.step = 0;
         self.read.page = 0;
@@ -90,16 +107,97 @@ impl Journal {
         self.follow();
         self.read.resume_filter = None;
     }
-    pub fn results(&mut self, only: bool) -> Result<Results, regex::Error> {
+    pub fn toggle_follow(&mut self) {
+        if self.read.paused.is_some() || self.read.top.is_some() {
+            self.follow();
+            self.selected = None;
+            self.reveal = true;
+        } else {
+            self.read.paused = Some(self.rows.back().map_or(0, |r| r.id));
+        }
+    }
+    pub fn visible_while_paused<'a>(&self, visible: &'a [usize]) -> &'a [usize] {
+        if let Some(last) = self.read.paused {
+            &visible[..visible.partition_point(|&i| self.rows[i].id <= last)]
+        } else {
+            visible
+        }
+    }
+    pub fn paused_count(&self) -> u64 {
+        let end = self.rows.back().map_or(0, |r| r.id);
+        end.saturating_sub(self.read.paused.unwrap_or(end))
+    }
+    /// Navigate problems in either direction, independent of active search.
+    pub fn problem(&mut self, reverse: bool) -> bool {
+        let anchor = self.read.issue.or(self.read.hit);
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|r| !r.heading && matches!(r.level, 1 | 2));
+        let found = if reverse {
+            rows.clone()
+                .rfind(|r| anchor.is_none_or(|id| r.id < id))
+                .or_else(|| rows.next_back())
+        } else {
+            rows.clone()
+                .find(|r| anchor.is_none_or(|id| r.id > id))
+                .or_else(|| rows.next())
+        };
+        let Some((id, unit)) = found.map(|r| (r.id, r.unit)) else {
+            return false;
+        };
+        if !self.query.is_empty() || self.filter != 0 {
+            self.read.resume_filter = Some((
+                std::mem::take(&mut self.query),
+                std::mem::take(&mut self.filter),
+            ));
+        }
+        self.follow();
+        self.read.issue = Some(id);
+        self.read.top = Some(id);
+        self.folded.remove(&unit);
+        self.selected = Some(unit);
+        self.peek = None;
+        self.reveal = true;
+        true
+    }
+    pub fn results(&mut self, only: bool) -> Result<Rc<Results>, regex::Error> {
+        let last = self.rows.back().map(|r| r.id);
+        if let Some(c) = &self.read.snapshot
+            && c.last == last
+            && c.only == only
+            && c.filter == self.filter
+            && c.query == self.query
+            && c.regex == self.regex
+            && c.folded == self.folded.len()
+        {
+            return Ok(c.result.clone());
+        }
+        let result = Rc::new(self.compute_results(only)?);
+        self.read.snapshot = Some(Snapshot {
+            last,
+            query: self.query.clone(),
+            regex: self.regex,
+            filter: self.filter,
+            only,
+            folded: self.folded.len(),
+            result: result.clone(),
+        });
+        Ok(result)
+    }
+    fn compute_results(&mut self, only: bool) -> Result<Results, regex::Error> {
         if self.query.is_empty() && self.filter == 0 {
             self.read.cache = None;
-            let rows = self
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.heading || !self.folded.contains(&r.unit))
-                .map(|(i, _)| i)
-                .collect();
+            let rows = if self.folded.is_empty() {
+                (0..self.rows.len()).collect()
+            } else {
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.heading || !self.folded.contains(&r.unit))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
             return Ok(Results {
                 rows,
                 pattern: None,
@@ -145,6 +243,8 @@ impl Journal {
     }
     pub fn find_next(&mut self, reverse: bool) {
         if !self.query.is_empty() || self.filter > 0 {
+            self.read.issue = None;
+            self.read.paused = None;
             self.read.step += if reverse { -1 } else { 1 };
         }
     }
@@ -178,7 +278,7 @@ impl Journal {
         let step = delta
             .saturating_add((page as isize).saturating_mul(cap.saturating_sub(1).max(1) as isize));
         let first = top.saturating_add_signed(step).min(max);
-        if first == max && step > 0 {
+        if first == max && step > 0 && self.read.paused.is_none() {
             self.follow();
         } else if let Some(&idx) = visible.get(first)
             && (self.read.top.is_some() || first < max)
@@ -199,11 +299,11 @@ mod tests {
         for i in 0..10 {
             j.record(format!("match {i}"));
         }
-        let visible = j.results(true).unwrap().rows;
+        let visible = j.results(true).unwrap().rows.clone();
         assert_eq!(j.first_row(&visible, 3, -2), 5);
         j.record("unrelated".into());
         j.record("match 10".into());
-        let visible = j.results(true).unwrap().rows;
+        let visible = j.results(true).unwrap().rows.clone();
         assert_eq!(j.first_row(&visible, 3, 0), 5);
         j.follow();
         assert_eq!(j.first_row(&visible, 3, 0), 8);
@@ -264,5 +364,42 @@ mod tests {
         assert!(!log.contains(1));
         log.query = "task".into();
         assert!(log.results(true).unwrap().hits.is_empty());
+    }
+
+    #[test]
+    fn issues_skip_commands_wrap_and_leave_filters_recoverable() {
+        let mut log = Journal::default();
+        log.command("echo ERROR");
+        log.record("INFO first".into());
+        log.record("WARN network".into());
+        log.record("ERROR timeout".into());
+        log.folded.insert(1);
+        log.query = "first".into();
+        assert!(log.problem(false));
+        assert_eq!(log.read.issue, Some(3));
+        assert_eq!(log.read.resume_filter.as_ref().unwrap().0, "first");
+        assert!(log.folded.is_empty());
+        log.problem(true);
+        assert_eq!(log.read.issue, Some(4));
+        log.problem(false);
+        assert_eq!(log.read.issue, Some(3));
+        log.follow();
+        assert!(log.read.issue.is_none());
+    }
+    #[test]
+    fn cache_and_pause_track_new_output() {
+        let mut log = Journal::default();
+        log.record("INFO hello".into());
+        let a = log.results(false).unwrap();
+        assert!(Rc::ptr_eq(&a, &log.results(false).unwrap()));
+        log.toggle_follow();
+        log.record("WARN delayed".into());
+        assert_eq!(log.paused_count(), 1);
+        assert_eq!(log.counts, [1, 1, 0, 0, 0]);
+        let b = log.results(false).unwrap();
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert_eq!(log.visible_while_paused(&b.rows), [0]);
+        log.toggle_follow();
+        assert_eq!(log.visible_while_paused(&b.rows), [0, 1]);
     }
 }

@@ -1,5 +1,4 @@
 use crate::{
-    ai::{self, Job, Marks},
     config::{Entry, Profile},
     files::{Browser, Reply, Request},
     session::{self, Event, Input, Link, Secret, Size},
@@ -11,7 +10,7 @@ use encoding_rs::Decoder;
 use std::{
     collections::{HashSet, VecDeque},
     num::NonZeroU16,
-    sync::mpsc::TryRecvError,
+    sync::{Arc, mpsc::TryRecvError},
     time::Instant,
 };
 use winit::event_loop::EventLoopProxy;
@@ -22,11 +21,18 @@ pub fn level(text: &str) -> usize {
         .split(|c: char| !c.is_ascii_alphabetic())
         .filter(|s| !s.is_empty())
     {
-        match word.to_ascii_lowercase().as_str() {
-            "error" | "failed" | "failure" | "exception" | "fatal" | "panic" => return 2,
-            "warn" | "warning" => return 1,
-            "debug" => return 3,
-            "trace" => return 4,
+        if word.len() > 9 {
+            continue;
+        }
+        let mut short = [0; 9];
+        let token = &mut short[..word.len()];
+        token.copy_from_slice(word.as_bytes());
+        token.make_ascii_lowercase();
+        match &*token {
+            b"error" | b"failed" | b"failure" | b"exception" | b"fatal" | b"panic" => return 2,
+            b"warn" | b"warning" => return 1,
+            b"debug" => return 3,
+            b"trace" => return 4,
             _ => (),
         }
     }
@@ -45,13 +51,17 @@ fn echoed_command(s: &str) -> Option<&str> {
 pub struct Line {
     pub id: u64,
     pub unit: u64,
-    pub time: String,
-    pub day: String,
+    pub timestamp: Arc<str>,
     pub lane: u32,
     pub text: String,
     pub level: usize,
     pub heading: bool,
     pub kind: crate::rich::Kind,
+}
+impl Line {
+    pub fn time(&self) -> &str {
+        &self.timestamp[11..]
+    }
 }
 #[derive(Default)]
 pub struct Journal {
@@ -77,9 +87,10 @@ pub struct Journal {
     pub regex: bool,
     pub filter: usize,
     pub read: crate::reading::Reading,
-    pub ai: Option<Job>,
-    pub marks: Marks,
-    pub styled: bool,
+    pub headings: VecDeque<u64>,
+    pub counts: [usize; 5],
+    pub more: bool,
+    clock: Option<(i64, Arc<str>)>,
     next: u64,
     awaiting_echo: bool,
     raw_enter: bool,
@@ -100,12 +111,31 @@ impl Journal {
             context.classify(&text)
         };
         let level = level(&text);
-        let now = Local::now();
+        let now = chrono::Utc::now();
+        let second = now.timestamp();
+        if self.clock.as_ref().is_none_or(|(last, _)| *last != second) {
+            self.clock = Some((
+                second,
+                now.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if heading {
+            self.headings.push_back(self.next);
+        } else {
+            self.counts[level] += 1;
+        }
+
+        // Avoid doubling the ring to 8192 allocations on busy sessions.
+        if self.rows.len() == 4096 && self.rows.capacity() < 5001 {
+            self.rows.reserve_exact(5001 - self.rows.len());
+        }
         self.rows.push_back(Line {
             id: self.next,
             unit: self.unit,
-            time: now.format("%H:%M:%S").to_string(),
-            day: now.format("%Y-%m-%d").to_string(),
+            timestamp: self.clock.as_ref().unwrap().1.clone(),
             lane: self.lane.max(1),
             text,
             level,
@@ -133,9 +163,13 @@ impl Journal {
         let Some(old) = self.rows.remove(index) else {
             return;
         };
-        self.marks.remove(&old.id);
-        self.markers.remove(&old.id);
-        self.folded.remove(&old.id);
+        if old.heading {
+            self.headings.pop_front();
+            self.markers.remove(&old.id);
+            self.folded.remove(&old.id);
+        } else {
+            self.counts[old.level] -= 1;
+        }
         if self.peek == Some(old.id) {
             self.peek = None;
         }
@@ -144,6 +178,9 @@ impl Journal {
         }
         if self.selected == Some(old.id) {
             self.selected = None;
+        }
+        if self.read.issue == Some(old.id) {
+            self.read.issue = None;
         }
         if self.read.hit == Some(old.id) {
             self.read.hit = None;
@@ -167,7 +204,9 @@ impl Journal {
         self.awaiting_echo = true;
         self.raw_enter = false;
         self.selected = None;
-        self.follow();
+        if self.read.paused.is_none() {
+            self.follow();
+        }
     }
     pub fn record(&mut self, text: String) {
         // The interactive shell can echo a submitted command, once. Never
@@ -191,32 +230,23 @@ impl Journal {
         }
         self.push(text, false);
     }
-    pub fn source(&self) -> Vec<(u64, String)> {
+    pub fn group_text(&self, limit: usize) -> Result<String> {
         let unit = self.selected.unwrap_or(self.unit);
-        self.rows
-            .iter()
-            .filter(|r| r.unit == unit && !r.heading && !r.text.trim().is_empty())
-            .map(|r| (r.id, r.text.clone()))
-            .collect()
-    }
-    pub fn preview(&self, visible: &[usize]) -> Result<Vec<(u64, String)>> {
-        let unit = self.selected.unwrap_or(self.unit);
-        let mut lines = Vec::new();
-        let mut bytes = 0;
-        for &idx in visible {
-            let r = &self.rows[idx];
-            if r.unit != unit || r.heading || r.text.trim().is_empty() {
-                continue;
+        let mut output = String::new();
+        let mut first = true;
+        for line in self.rows.iter().filter(|r| r.unit == unit && !r.heading) {
+            if !first {
+                output.push('\n');
             }
-            bytes += r.text.len();
+            first = false;
             ensure!(
-                lines.len() < 500 && bytes <= 65536,
-                "超过 500 行或 64 KiB，请筛选并开启仅匹配行"
+                output.len() + line.text.len() <= limit,
+                "内容过长，请到归档导出"
             );
-            lines.push((r.id, r.text.clone()));
+            output.push_str(&line.text);
         }
-        ensure!(!lines.is_empty(), "请先展开命令并选择有输出的行");
-        Ok(lines)
+        ensure!(!output.trim().is_empty(), "本组没有输出");
+        Ok(output)
     }
     pub fn title(&self) -> String {
         self.rows
@@ -233,32 +263,6 @@ impl Journal {
             lane: self.lane,
             ..Self::default()
         };
-    }
-    pub fn update_ai(&mut self) -> Option<String> {
-        loop {
-            let job = self.ai.as_ref()?;
-            match job.rx.try_recv() {
-                Ok(ai::Update::Insert(changes)) => {
-                    for (k, v) in changes {
-                        if self.contains(k) {
-                            self.marks.insert(k, v);
-                        }
-                    }
-                    self.styled = true;
-                }
-                Ok(ai::Update::Done(result)) => {
-                    self.ai = None;
-                    return Some(
-                        result.map_or_else(|e| format!("{e:#}"), |_| "已应用 AI 排版".into()),
-                    );
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.ai = None;
-                    return Some("美化进程已退出".into());
-                }
-                Err(_) => return None,
-            }
-        }
     }
 }
 
@@ -354,7 +358,7 @@ fn cursor_text(screen: &vt100::Screen, cols: u16) -> String {
     while start > 0 && screen.row_wrapped(start - 1) {
         start -= 1;
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(usize::from(cols));
     for r in start..=row {
         for c in 0..cols {
             if let Some(cell) = screen.cell(r, c) {
@@ -499,7 +503,7 @@ impl Tab {
     }
     pub fn poll(&mut self) -> Option<String> {
         let before = self.log.next;
-        let mut notice = self.log.update_ai();
+        let mut notice = None;
         for lane in self
             .others
             .iter_mut()
@@ -583,7 +587,9 @@ impl Terminal {
     }
     fn poll(&mut self, log: &mut Journal) -> Option<String> {
         let mut notice = None;
-        for _ in 0..32 {
+        self.link.as_ref()?.arm();
+        let started = Instant::now();
+        for _ in 0..session::CAPACITY {
             let Some(link) = &self.link else {
                 break;
             };
@@ -593,7 +599,15 @@ impl Terminal {
                     self.since = Instant::now();
                 }
                 Ok(Event::Verify(fp)) => self.status = Status::Verify(fp),
-                Ok(Event::Output(data)) => self.feed(&data, log),
+                Ok(Event::Output(data)) => {
+                    self.feed(&data, log);
+                    if started.elapsed() >= std::time::Duration::from_millis(5)
+                        && let Some(link) = &self.link
+                    {
+                        link.schedule();
+                        break;
+                    }
+                }
                 Ok(Event::Notice(msg)) => notice = Some(msg),
                 Ok(Event::File(reply)) => {
                     if !matches!(reply, Reply::Progress(_)) {
@@ -668,25 +682,17 @@ mod tests {
     }
 
     #[test]
-    fn ai_snapshot_is_bound_to_the_filtered_unit_and_is_immutable() {
+    fn copy_group_keeps_indentation_and_blank_lines() {
         let mut log = Journal::default();
-        log.command("first");
-        log.record("WARN old".into());
-        log.command("second");
-        log.record("hidden".into());
-        log.record("WARN matching".into());
-        log.query = "warn".into();
-        let ids = log.results(true).unwrap().rows;
-        let frozen = log.preview(&ids).unwrap();
-        log.record("WARN arrived after confirmation".into());
-        assert_eq!(frozen, vec![(5, "WARN matching".to_string())]);
+        log.command("cat sample");
+        log.record("    first".into());
+        log.record(String::new());
+        log.record("last".into());
+        log.command("next");
         log.selected = Some(1);
-        assert_eq!(
-            log.preview(&ids).unwrap(),
-            vec![(2, "WARN old".to_string())]
-        );
+        assert_eq!(log.group_text(32).unwrap(), "    first\n\nlast");
+        assert!(log.group_text(8).is_err());
     }
-
     #[test]
     fn direct_commands_use_visible_echo_and_never_hide_next_line() {
         let mut j = Journal {
@@ -698,7 +704,7 @@ mod tests {
         j.command("echo hello");
         j.record("shell$ echo hello".into());
         j.record("echo hello".into());
-        assert_eq!(j.source()[0].1, "echo hello");
+        assert_eq!(j.group_text(1024).unwrap(), "echo hello");
         j.raw_enter = true;
         j.record("Password:".into());
         assert!(!j.rows.back().unwrap().heading);

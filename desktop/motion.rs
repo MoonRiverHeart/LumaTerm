@@ -14,7 +14,6 @@ pub struct View {
     page: Page,
     session: Option<(usize, Mode, bool)>,
     archive: Option<i64>,
-    preview: bool,
     switcher: bool,
     history: bool,
     variant: usize,
@@ -31,7 +30,6 @@ impl App {
                 .filter(|_| self.page == Page::Session)
                 .map(|t| (self.active, t.mode, t.mode == Mode::Logs && t.log.timeline)),
             archive: self.archive.query.session,
-            preview: self.preview.is_some(),
             switcher: self.switcher.open,
             history: self.pin_history,
             variant: self.config.palette,

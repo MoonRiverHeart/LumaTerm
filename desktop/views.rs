@@ -9,7 +9,6 @@ use std::time::Duration;
 
 impl App {
     pub fn view(&mut self, ui: &mut Ui) {
-        self.poll();
         crate::motion::begin(self.config.animations);
         ui.theme = palette(self.config.palette);
         let t = ui.theme;
@@ -19,7 +18,9 @@ impl App {
             self.splash(ui, b, start);
             return;
         }
-        if let Some(wall) = &self.chrome.wall {
+        if self.chrome.snapshot.is_none()
+            && let Some(wall) = &self.chrome.wall
+        {
             let scale = (b.w / wall.width() as f32).max(b.h / wall.height() as f32);
             let (w, h) = (wall.width() as f32 * scale, wall.height() as f32 * scale);
             ui.paint
@@ -309,10 +310,13 @@ impl App {
     fn home_view(&mut self, ui: &mut Ui, r: R) {
         let t = ui.theme;
         title(ui, R::new(r.x, r.y, r.w, 38.), "连接管理");
-        if primary(ui, R::new(r.right() - 116., r.y, 116., 38.), "＋  新建连接") {
-            self.form(Profile::default(), None);
-        }
-        sub(ui, R::new(r.x, r.y + 57., r.w, 24.), "快速开始");
+        self.editor.field(
+            ui,
+            "query",
+            R::new(r.right() - 286., r.y, 286., 37.),
+            &self.query,
+            "搜索主机或分组",
+        );
         let w = (r.w - 28.) / 3.;
         let cards = [
             ("SSH", "远程终端与 SFTP", "key", ACCENT, Protocol::Ssh),
@@ -326,7 +330,7 @@ impl App {
             ),
         ];
         for (i, (label, desc, logo, color, protocol)) in cards.into_iter().enumerate() {
-            let a = R::new(r.x + i as f32 * (w + 14.), r.y + 90., w, 90.);
+            let a = R::new(r.x + i as f32 * (w + 14.), r.y + 62., w, 78.);
             let c = if self.config.palette == 1 {
                 ink(t, color)
             } else {
@@ -371,19 +375,12 @@ impl App {
         }
         bold(
             ui,
-            R::new(r.x, r.y + 215., 220., 36.),
-            &format!("已保存的连接   {}", self.config.connections.len()),
+            R::new(r.x, r.y + 161., 220., 34.),
+            &format!("已保存   {}", self.config.connections.len()),
             17.,
             t.text,
         );
-        self.editor.field(
-            ui,
-            "query",
-            R::new(r.right() - 286., r.y + 213., 286., 37.),
-            &self.query,
-            "搜索名称、主机、分组或协议",
-        );
-        let list = R::new(r.x, r.y + 270., r.w, r.h - 270.);
+        let list = R::new(r.x, r.y + 207., r.w, r.h - 207.);
         panel(ui, list);
         let q = self.query.to_lowercase();
         let mut indices: Vec<_> = self
@@ -392,16 +389,17 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                format!(
-                    "{} {} {} {} {}",
-                    p.name,
-                    p.username,
-                    p.host,
-                    p.group,
-                    p.protocol.label()
-                )
-                .to_lowercase()
-                .contains(&q)
+                q.is_empty()
+                    || format!(
+                        "{} {} {} {} {}",
+                        p.name,
+                        p.username,
+                        p.host,
+                        p.group,
+                        p.protocol.label()
+                    )
+                    .to_lowercase()
+                    .contains(&q)
             })
             .map(|(i, _)| i)
             .collect();
@@ -430,20 +428,14 @@ impl App {
                 mix(t.surface, t.accent, 0.14),
             );
             icon(&mut ui.paint, "host", x, y, t.accent);
-            let (a, b) = if q.is_empty() {
-                ("还没有保存的连接", "选择上方的 SSH 或 Telnet 开始连接")
-            } else {
-                ("没有匹配的连接", "试试主机地址或分组名称")
-            };
             ui.paint.text(
-                R::new(list.x, y + 39., list.w, 28.),
-                a,
-                Text::new(16., t.text).bold().center(),
-            );
-            ui.paint.text(
-                R::new(list.x, y + 70., list.w, 24.),
-                b,
-                Text::new(13., t.muted).center(),
+                R::new(list.x, y + 40., list.w, 28.),
+                if q.is_empty() {
+                    "暂无已保存的连接"
+                } else {
+                    "没有匹配的连接"
+                },
+                Text::new(15., t.muted).center(),
             );
             return;
         }
