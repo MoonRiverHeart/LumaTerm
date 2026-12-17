@@ -166,7 +166,7 @@ impl Journal {
                 .unwrap_or_else(|| format!("T{}  ·  {}", cmd.lane, cmd.time()));
             let node = TimelineItem {
                 stamp: &stamp,
-                title: cmd.label(),
+                title: &crate::command::preview(cmd.label()),
                 selected: active,
                 muted: !in_filter,
             };
@@ -302,7 +302,7 @@ impl crate::app::App {
             };
             let item = TimelineItem {
                 stamp: &format!("{}   T{}", c.time(), c.lane),
-                title: c.label(),
+                title: &crate::command::preview(c.label()),
                 selected: log.selected == Some(id),
                 muted: false,
             };

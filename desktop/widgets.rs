@@ -300,6 +300,7 @@ pub fn copy(clipboard: &mut Option<arboard::Clipboard>, text: String) -> anyhow:
 #[derive(Default)]
 pub struct Editor {
     pub focus: &'static str,
+    pub command: crate::command::Cursor,
     pub ime: String,
     pub caret: usize,
     pub all: bool,
@@ -311,6 +312,7 @@ pub struct Editor {
 impl Editor {
     pub fn focus(&mut self, id: &'static str) {
         self.focus = id;
+        self.command.reset();
         self.all = false;
         self.caret = usize::MAX;
         self.ime.clear();

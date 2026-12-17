@@ -492,7 +492,7 @@ impl App {
     pub fn template_save(&mut self) -> Result<()> {
         ensure!(!self.template.command.trim().is_empty(), "请输入命令");
         if self.template.name.trim().is_empty() {
-            self.template.name = self.template.command.clone();
+            self.template.name = crate::command::preview(&self.template.command).into_owned();
         }
         let item = std::mem::take(&mut self.template);
         if let Some(i) = self.edit_template.take() {
@@ -542,6 +542,10 @@ impl App {
             self.editor.clipboard = Some(arboard::Clipboard::new()?);
         }
         let s = self.editor.clipboard.as_mut().unwrap().get_text()?;
+        if self.editing_command() {
+            // Treat even a single CR or Tab as text, never a key binding.
+            return self.edit_command(&s, true);
+        }
         if self.raw() {
             ensure!(s.len() <= 1024 * 1024, "剪贴板文本超过 1 MiB");
             let tab = &mut self.tabs[self.active];
@@ -705,7 +709,11 @@ impl App {
             return Ok(());
         }
         let id = self.editor.focus;
-        if id == "draft" && matches!(key, "\x1b[A" | "\x1b[B" | "\t") {
+        if id == "draft"
+            && matches!(key, "\x1b[A" | "\x1b[B" | "\t")
+            && (self.tabs[self.active].suggest.is_some()
+                || !self.editor.command.multiline(&self.tabs[self.active].draft))
+        {
             let mut items = self.choices();
             if items.is_empty() && key != "\t" {
                 items = self
@@ -744,6 +752,9 @@ impl App {
             }
             return Ok(());
         }
+        if self.editing_command() && key != "\r" && key != "\x1b[Z" {
+            return self.edit_command(key, false);
+        }
         if matches!(key, "\t" | "\x1b[Z") {
             self.editor.cycle(key != "\t");
             return Ok(());
@@ -780,7 +791,6 @@ impl App {
                 &mut self.query
             }
             "title" => &mut self.template.name,
-            "cmd" => &mut self.template.command,
             "category" => &mut self.template.group,
             "hex" => {
                 let Some(picker) = &mut self.picker else {
@@ -795,12 +805,6 @@ impl App {
             "pin" => {
                 self.history_scroll = 0;
                 &mut self.history_query
-            }
-            "draft" => {
-                let tab = &mut self.tabs[self.active];
-                tab.suggest = None;
-                tab.draft_backup = None;
-                &mut tab.draft
             }
             "filter" => {
                 let log = &mut self.tabs[self.active].log;

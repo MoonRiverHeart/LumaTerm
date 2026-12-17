@@ -1,5 +1,6 @@
 use crate::{
     app::{App, Page},
+    command::{Layout as CommandLayout, preview},
     config::{Entry, Protocol},
     files::Request,
     session::Input,
@@ -241,12 +242,9 @@ impl App {
             body.w -= 246.;
         }
         let mode = self.tabs[i].mode;
-        let inner = R::new(
-            body.x,
-            body.y,
-            body.w,
-            if live { body.h - 53. } else { body.h },
-        );
+        let input = live.then(|| CommandLayout::new(&self.tabs[i].draft, body.w - 166.));
+        let height = input.as_ref().map_or(0., |input| input.height() + 13.);
+        let inner = R::new(body.x, body.y, body.w, body.h - height);
         if mode == Mode::Screen {
             self.screen(ui, inner);
         } else {
@@ -255,7 +253,9 @@ impl App {
         if self.page != Page::Session {
             return;
         }
-        self.command_bar(ui, R::new(body.x, body.bottom() - 40., body.w, 40.));
+        if let Some(input) = input {
+            self.command_bar(ui, R::new(body.x, body.bottom() - 40., body.w, 40.), input);
+        }
     }
     fn pinned(&mut self, ui: &mut Ui, r: R) {
         let t = ui.theme;
@@ -300,7 +300,7 @@ impl App {
                 }
                 p.text(
                     R::new(a.x + 6., a.y + 3., a.w - 13., 23.),
-                    &e.command,
+                    &preview(&e.command),
                     Text::new(13., t.text),
                 );
                 p.text(
@@ -317,7 +317,7 @@ impl App {
             }
         }
     }
-    fn command_bar(&mut self, ui: &mut Ui, r: R) {
+    fn command_bar(&mut self, ui: &mut Ui, r: R, input: CommandLayout) {
         let t = ui.theme;
         let tab = &self.tabs[self.active];
         if tab.status != Status::Live {
@@ -337,21 +337,30 @@ impl App {
             return;
         }
         let offset = if hint { 172. } else { 0. };
-        self.editor.field(
+        let top = r.bottom() - input.height();
+        input.draw(
             ui,
-            "draft",
-            R::new(r.x + offset, r.y, r.w - 166. - offset, 40.),
-            &tab.draft,
-            "输入命令",
+            R::new(r.x + offset, top, r.w - 166. - offset, input.height()),
+            ("draft", &tab.draft),
+            &mut self.editor,
+            &mut self.bars,
+            &mut self.mono,
         );
-        if primary(ui, R::new(r.right() - 80., r.y, 80., 40.), "执行") {
+        let label = if tab.draft.contains('\n') {
+            "执行全部"
+        } else {
+            "执行"
+        };
+        if primary(ui, R::new(r.right() - 80., r.y, 80., 40.), label) {
             let cmd = tab.draft.clone();
             let res = self.execute(&cmd);
             self.check(res);
             return;
         }
         if icon_btn(ui, R::new(r.right() - 160., r.y + 2., 32., 36.), "paste") {
-            self.editor.focus("draft");
+            if self.editor.focus != "draft" {
+                self.editor.focus("draft");
+            }
             let res = self.paste();
             self.check(res);
             return;
@@ -365,7 +374,9 @@ impl App {
             return;
         }
         let tab = &self.tabs[self.active];
-        if self.editor.focus == "draft" && (!tab.draft.is_empty() || tab.suggest.is_some()) {
+        if self.editor.focus == "draft"
+            && (tab.suggest.is_some() || (!tab.draft.is_empty() && !tab.draft.contains('\n')))
+        {
             let options = self.choices();
             let selected = tab.suggest.unwrap_or(0);
             let first = selected.saturating_sub(3);
@@ -375,7 +386,7 @@ impl App {
             }
             let area = R::new(
                 r.x,
-                r.y - 14. - n as f32 * 35.,
+                top - 14. - n as f32 * 35.,
                 r.w - 166.,
                 n as f32 * 35. + 10.,
             );
@@ -393,7 +404,7 @@ impl App {
                     }
                     p.text(
                         R::new(a.x + 9., a.y, a.w - 18., a.h),
-                        cmd,
+                        &preview(cmd),
                         Text::new(13., t.text),
                     );
                 }) {
@@ -978,11 +989,20 @@ impl App {
                         p.text(R::new(x + 9., a.y, 90., h), &stamp, Text::new(12., t.muted));
                     }
                     let label = R::new(x + 143., a.y, a.w - 174., h);
-                    let command = row.label();
+                    let command = if part.is_label() {
+                        preview(row.label())
+                    } else {
+                        std::borrow::Cow::Borrowed(row.label())
+                    };
                     let range = if part.is_label() {
                         0..command.len()
                     } else {
-                        part.mark(p, label, row.text.len(), mix(t.soft, t.accent, 0.56));
+                        part.mark(
+                            p,
+                            label,
+                            crate::command::display(&row.text, true).len(),
+                            mix(t.soft, t.accent, 0.56),
+                        );
                         part.range()
                     };
                     Render {
@@ -992,7 +1012,7 @@ impl App {
                         search: pattern.as_ref(),
                         highlights: &mut highlights,
                     }
-                    .draw_command(p, label, command, range);
+                    .draw_command(p, label, &command, range);
                 }) {
                     if j == 0 {
                         log.read.top = Some(row.unit);

@@ -304,7 +304,7 @@ impl App {
                 }else if tab.mode==Mode::Screen{
                     steps.push((R::new(x+10.,top+64.,w-20.,44.),"并行终端","＋ 新开一个独立终端，× 只关闭当前终端。点击终端输入，Ctrl + C 中断，Ctrl + Shift + C / V 复制粘贴。"));
                 }else{steps.push((main,"文件","选择目录后单击文件操作按钮。左侧为本机，右侧为远端。"));}
-                if tab.mode!=Mode::Files{steps.push((R::new(x+11.,b.h-62.,w-22.,52.),"命令栏","Ctrl + Shift + K 聚焦，↑ ↓ 选择历史，Tab 补全，Enter 执行，Esc 返回。行首空格只跳过历史，回显仍会归档。"));}
+                if tab.mode!=Mode::Files{steps.push((R::new(x+11.,b.h-62.,w-22.,52.),"命令栏","Shift + Enter 换行，Enter 执行整段，Esc 返回。单行 ↑ ↓ 选历史，Tab 补全。行首空格只跳过历史，回显仍会归档。"));}
             }
             Page::Recordings=>{
                 steps.push((R::new(x+14.,top+12.,w-28.,148.),"归档筛选","点击分组展开或收起，选择连接查看历次会话。可按名称、时间或正则查询，打开会话后可筛选日志级别。"));

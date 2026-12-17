@@ -314,10 +314,16 @@ impl App {
         let columns = ((list.w - 205.) / cell_width(14.)).floor() as usize;
         a.layout.update(
             columns,
-            a.rows
-                .iter()
-                .enumerate()
-                .map(|(i, item)| (i, if single { item.title.as_str() } else { "" })),
+            a.rows.iter().enumerate().map(|(i, item)| {
+                (
+                    i,
+                    if single {
+                        crate::command::display(&item.title, item.heading)
+                    } else {
+                        ""
+                    },
+                )
+            }),
         );
         if let Some(part) = anchor {
             a.scroll = a.layout.position(part.index, part.start);
@@ -382,7 +388,7 @@ impl App {
                     part.mark(
                         p,
                         R::new(area.x, area.y, area.w, h),
-                        item.title.len(),
+                        crate::command::display(&item.title, item.heading).len(),
                         mix(t.background, t.accent, 0.65),
                     );
                     let mut render = Render {

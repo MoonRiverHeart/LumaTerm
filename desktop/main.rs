@@ -4,6 +4,7 @@ mod app;
 mod archive;
 mod chrome;
 mod colors;
+mod command;
 mod config;
 mod files;
 mod filters;
@@ -325,6 +326,7 @@ impl Desktop {
                 return Ok(());
             }
             let s = match name {
+                Enter if shift && app.editing_command() => "\n",
                 Enter => "\r",
                 Backspace => "\x7f",
                 Tab if shift => "\x1b[Z",
@@ -511,7 +513,11 @@ impl Desktop {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.app.editor.ime.clear();
-                let res = self.app.key(&text);
+                let res = if self.app.editing_command() {
+                    self.app.edit_command(&text, true)
+                } else {
+                    self.app.key(&text)
+                };
                 self.app.check(res);
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.app.editor.ime = text,

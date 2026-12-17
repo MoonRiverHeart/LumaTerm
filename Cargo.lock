@@ -1385,6 +1385,7 @@ dependencies = [
  "softbuffer",
  "ssh2",
  "tempfile",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
  "winit",

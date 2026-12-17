@@ -13,7 +13,7 @@ impl Journal {
     pub(crate) fn begin_shell(&mut self, lane: u32) {
         self.enter(lane);
         self.unit = 0;
-        self.awaiting_echo = false;
+        self.awaiting_echo = None;
         self.syntax.remove(&lane);
     }
 

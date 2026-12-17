@@ -116,16 +116,17 @@ impl Layout {
                     continue;
                 }
             }
-            if row.text.len() > columns && !row.text.is_ascii() {
+            let text = crate::command::display(&row.text, row.heading);
+            if text.len() > columns && !text.is_ascii() {
                 let parts = cache
                     .ranges
                     .entry(row.id)
-                    .or_insert_with(|| ranges(&row.text, columns).into_boxed_slice());
+                    .or_insert_with(|| ranges(text, columns).into_boxed_slice());
                 for part in parts.iter() {
                     self.add(index, part.clone());
                 }
             } else {
-                split(&row.text, columns, |r| self.add(index, r));
+                split(text, columns, |r| self.add(index, r));
             }
         }
     }

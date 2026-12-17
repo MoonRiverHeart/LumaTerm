@@ -135,7 +135,7 @@ pub struct Journal {
     pub full_scroll: usize,
     pub markers: std::collections::BTreeMap<u64, (usize, String)>,
     pub lane: u32,
-    contexts: std::collections::HashMap<u32, (u64, bool)>,
+    contexts: std::collections::HashMap<u32, (u64, Option<prompt::Echo>)>,
     pub truncated: bool,
     syntax: std::collections::HashMap<u32, crate::rich::Context>,
     pub peek: Option<u64>,
@@ -156,7 +156,7 @@ pub struct Journal {
     pub more: bool,
     clock: Option<(i64, Arc<str>)>,
     next: u64,
-    awaiting_echo: bool,
+    awaiting_echo: Option<prompt::Echo>,
 }
 impl Journal {
     fn push(&mut self, text: String, spans: Vec<Span>, heading: bool) {
@@ -267,10 +267,10 @@ impl Journal {
     }
     pub fn command(&mut self, cmd: &str) {
         self.direct_command(cmd.into());
-        self.awaiting_echo = true;
+        self.awaiting_echo = Some(prompt::Echo::default());
     }
     fn direct_command(&mut self, command: String) {
-        self.awaiting_echo = false;
+        self.awaiting_echo = None;
         self.push(command, Vec::new(), true);
         self.selected = None;
         if self.read.paused.is_none() {
@@ -281,14 +281,14 @@ impl Journal {
         self.record_output(text, Vec::new());
     }
     fn record_output(&mut self, text: String, spans: Vec<Span>) {
-        // The interactive shell can echo a submitted command, once. Never
-        // suppress later output just because its suffix matches the command.
-        if std::mem::take(&mut self.awaiting_echo)
+        // Only discard a contiguous echo of the submitted command.
+        if let Some(mut echo) = self.awaiting_echo.take()
             && let Ok(index) = self.rows.binary_search_by_key(&self.unit, |r| r.id)
             && let Some(prev) = self.rows.get(index)
             && prev.heading
-            && prompt::is_echo(&text, &prev.text)
+            && echo.consume(&text, &prev.text)
         {
+            self.awaiting_echo = echo.more();
             return;
         }
         self.push(text, spans, false);
@@ -686,6 +686,17 @@ impl Terminal {
         }
     }
 }
+fn command_input(cmd: &str, bracketed: bool) -> String {
+    let body = cmd.strip_suffix('\n').unwrap_or(cmd);
+    if bracketed && cmd.contains(['\n', '\t']) {
+        format!("\x1b[200~{body}\x1b[201~\r")
+    } else {
+        let mut data = body.replace('\n', "\r");
+        data.push('\r');
+        data
+    }
+}
+
 impl Tab {
     pub fn interact(&mut self, data: Vec<u8>) -> Result<()> {
         let action = prompt::Action::from_bytes(&data);
@@ -694,17 +705,23 @@ impl Tab {
         Ok(())
     }
     pub fn execute(&mut self, cmd: &str) -> Result<Entry> {
-        ensure!(
-            !cmd.trim().is_empty() && !cmd.contains(['\r', '\n', '\0']),
-            "请输入单行命令"
-        );
-        self.current
-            .write(self.current.encode(&format!("{cmd}\r")))?;
+        let normalized = crate::command::normalize(cmd);
+        let cmd = normalized.as_ref();
+        ensure!(!cmd.trim().is_empty(), "请输入命令");
+        crate::command::validate(cmd)?;
+        // One queued write keeps the block intact. A final clipboard newline
+        // already supplies the submit key. Telnet adds LF to each CR later.
+        let bracketed = self.parser.screen().bracketed_paste();
+        let data = command_input(cmd, bracketed);
+        self.current.write(self.current.encode(&data))?;
         let time = Local::now().format("%m-%d %H:%M:%S").to_string();
         self.current.flush_blanks(&mut self.log, usize::MAX);
         self.current.direct = prompt::Direct::default();
         self.current.parser.callbacks_mut().command_start = None;
         self.log.command(cmd);
+        if bracketed {
+            self.log.awaiting_echo = Some(prompt::Echo::block());
+        }
         self.running = Some((time.clone(), Instant::now()));
         self.draft.clear();
         self.suggest = None;
@@ -1045,6 +1062,38 @@ mod tests {
         assert_eq!(log.group_text(32).unwrap(), "    first\n\nlast");
         assert!(log.group_text(8).is_err());
     }
+    #[test]
+    fn block_submission_uses_the_negotiated_protocol() {
+        assert_eq!(command_input("ls", true), "ls\r");
+        assert_eq!(command_input("a\nb\n", false), "a\rb\r");
+        assert_eq!(command_input("a\n\nb", true), "\x1b[200~a\n\nb\x1b[201~\r");
+        assert_eq!(command_input("a\nb\n", true), "\x1b[200~a\nb\x1b[201~\r");
+        assert_eq!(
+            crate::telnet::encode(command_input("a\n\nb\n", false).as_bytes()),
+            b"a\r\n\r\nb\r\n"
+        );
+    }
+
+    #[test]
+    fn bracketed_preview_and_repaint_do_not_duplicate_the_command() {
+        let mut j = Journal::default();
+        j.command("a=1\necho $a\n");
+        j.awaiting_echo = Some(prompt::Echo::block());
+        j.record("❯ a=1".into());
+        j.enter(2);
+        j.record("other lane".into());
+        j.enter(0);
+        j.record("❯ a=1".into());
+        j.record("echo $a".into());
+        j.record("1".into());
+        j.record("echo $a".into());
+        assert_eq!(j.group_text(100).unwrap(), "1\necho $a");
+        j.command("echo hello\nhello");
+        j.record("$ echo hello".into());
+        j.record("hello".into());
+        assert_eq!(j.group_text(100).unwrap(), "hello");
+    }
+
     #[test]
     fn command_bar_only_suppresses_the_matching_echo() {
         let mut j = Journal::default();

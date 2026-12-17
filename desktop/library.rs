@@ -1,5 +1,6 @@
 use crate::{
     app::{App, Confirm, Page},
+    command::{Layout as CommandLayout, preview},
     config::Entry,
     widgets::*,
 };
@@ -34,7 +35,6 @@ impl App {
             for (i, (k, name, v)) in [
                 ("title", "名称", &self.template.name),
                 ("category", "分类", &self.template.group),
-                ("cmd", "命令", &self.template.command),
             ]
             .into_iter()
             .enumerate()
@@ -44,7 +44,18 @@ impl App {
                 self.editor
                     .field(ui, k, R::new(r.x, y + 28., r.w, 38.), v, "");
             }
-            if primary(ui, R::new(r.x, r.y + 346., 112., 38.), "保存命令") {
+            let input = CommandLayout::new(&self.template.command, r.w);
+            sub(ui, R::new(r.x, r.y + 240., r.w, 23.), "命令");
+            let rect = R::new(r.x, r.y + 268., r.w, input.height());
+            input.draw(
+                ui,
+                rect,
+                ("cmd", &self.template.command),
+                &mut self.editor,
+                &mut self.bars,
+                &mut self.mono,
+            );
+            if primary(ui, R::new(r.x, rect.bottom() + 36., 112., 38.), "保存命令") {
                 let result = self.template_save();
                 self.check(result);
             }
@@ -55,7 +66,7 @@ impl App {
             bold(
                 ui,
                 R::new(r.x, r.y + 58., r.w, 32.),
-                &e.command,
+                &preview(&e.command),
                 16.,
                 t.text,
             );
@@ -170,7 +181,7 @@ impl App {
             bold(
                 ui,
                 R::new(a.x + 40., a.y + 7., a.w - 350., 26.),
-                shown,
+                &preview(shown),
                 14.,
                 t.text,
             );
@@ -196,7 +207,7 @@ impl App {
                     self.editor.focus("title");
                 } else {
                     let mut entry = e.clone();
-                    entry.name = entry.command.clone();
+                    entry.name = preview(&entry.command).into_owned();
                     self.config.commands.insert(0, entry);
                     self.save();
                     self.notice("已加入快捷命令");

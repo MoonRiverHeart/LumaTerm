@@ -102,7 +102,60 @@ fn shell_prompt(prefix: &str) -> bool {
             .any(|ch| ('\u{e0b0}'..='\u{e0d7}').contains(&ch))
 }
 
-pub(super) fn is_echo(text: &str, command: &str) -> bool {
+// Unbracketed shells can interleave output between submitted lines. Only
+// match a whole block when the terminal negotiated bracketed paste.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Echo {
+    offset: usize,
+    block: bool,
+    redrawn: bool,
+}
+
+impl Echo {
+    pub(super) fn block() -> Self {
+        Self {
+            block: true,
+            ..Default::default()
+        }
+    }
+    pub(super) fn more(self) -> Option<Self> {
+        (self.offset != 0).then_some(self)
+    }
+    pub(super) fn consume(&mut self, text: &str, command: &str) -> bool {
+        let body = crate::command::display(command, true);
+        let remaining = &body[self.offset..];
+        let line = remaining.split('\n').next().unwrap();
+        let matched = if self.offset == 0 {
+            is_echo(text, line)
+        } else {
+            text.trim_end() == line.trim_end()
+        };
+        if !matched {
+            // Readline may repaint the highlighted paste once from the
+            // prompt before echoing its last line. Require the prompt here.
+            let first = body.split('\n').next().unwrap();
+            if self.offset > 0
+                && !self.redrawn
+                && !first.is_empty()
+                && text.trim_end() != first.trim_end()
+                && is_echo(text, first)
+            {
+                self.redrawn = true;
+                self.offset = first.len() + 1;
+                return true;
+            }
+            return false;
+        }
+        if self.block && line.len() < remaining.len() {
+            self.offset += line.len() + 1;
+        } else {
+            self.offset = 0;
+        }
+        true
+    }
+}
+
+fn is_echo(text: &str, command: &str) -> bool {
     text.trim_end()
         .strip_suffix(command.trim_end())
         .is_some_and(|prefix| prefix.trim().is_empty() || shell_prompt(prefix))
@@ -295,6 +348,11 @@ mod tests {
             t.parser.screen().contents().contains("2411") && t.log.headings.len() >= 2
         });
         assert_eq!(commands(&t), [prompt, cmd]);
+        let block = "$lumaResult = 7000\r\nWrite-Output ($lumaResult + 43)\r\n";
+        let entry = t.execute(block).unwrap();
+        wait(&mut t, |t| t.parser.screen().contents().contains("7043"));
+        assert_eq!(entry.command, block.replace("\r\n", "\n"));
+        assert_eq!(commands(&t), [prompt, cmd, &entry.command]);
         t.interact(b"exit\r".to_vec()).unwrap();
     }
 
@@ -355,6 +413,10 @@ mod tests {
         });
         assert_eq!(t.log.headings.len(), 3);
         assert!(t.log.rows.iter().all(|r| !r.text.contains("hidden-answer")));
+        let entry = t.execute("n=42\r\nprintf '多行-%s\\n' \"$n\"\r\n").unwrap();
+        wait_for(&mut t, |t| t.log.rows.iter().any(|r| r.text == "多行-42"));
+        assert_eq!(entry.command, "n=42\nprintf '多行-%s\\n' \"$n\"\n");
+        assert_eq!(t.log.headings.len(), 4);
         t.interact(b"exit\r".to_vec()).unwrap();
     }
 
