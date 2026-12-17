@@ -4,11 +4,13 @@
 
 LumaTerm 把 SSH、Telnet 和本地终端放在同一个原生桌面窗口里。左侧切换会话，右侧可在实时终端、命令日志和 SSH 文件视图间切换。界面由 [Luma UI](https://github.com/MoonRiverHeart/luma-ui) 绘制，Rust 直接管理终端和网络连接。
 
-![LumaTerm 工作区](docs/workspace.png)
+![LumaTerm 2.1 日志工作区](docs/wrapped-output.png)
 
 截图使用本地测试数据。
 
-本文介绍主分支。已发布的 [LumaTerm 2.0](https://github.com/MoonRiverHeart/LumaTerm/releases/tag/v2.0.0) 与当前开发版的界面有所区别。旧版 DebugInSSH 的网页、PWA、Tauri 和本地桥接服务保存在 [v1.2.5](https://github.com/MoonRiverHeart/LumaTerm/tree/v1.2.5)，主线只维护原生桌面端。
+[下载 LumaTerm 2.1.0](https://github.com/MoonRiverHeart/LumaTerm/releases/tag/v2.1.0)，提供 Windows x64、Linux x64 和 macOS Apple Silicon 桌面版。
+
+旧版 DebugInSSH 的网页、PWA、Tauri 和本地桥接服务保存在 [v1.2.5](https://github.com/MoonRiverHeart/LumaTerm/tree/v1.2.5)，主线只维护原生桌面端。
 
 ## 启动
 
@@ -50,7 +52,7 @@ SSH 连接默认使用 UTF-8。连接 Linux 时，程序会为当前通道请求
 
 无终端样式的日志和归档使用相同的本地渲染逻辑。代码和堆栈用等宽字体，JSON 区分键、值与数字，日志标出级别，键值对、管道分隔表格、差异行和标题分别排版。识别基于输出特征和命令上下文，可能判断有误。点击日志右上角的「… → 切换原文」可以关闭排版。相邻行重复的时间和级别会自动收起，悬停可查看。点行尾箭头可查看长行，支持展开有效的单行 JSON。整个排版过程在本机完成。
 
-[查看折行和终端样式](docs/wrapped-output.png) · [查看时间线标记](docs/timeline.png) · [查看归档排版](docs/archive.png)
+[查看工作区](docs/workspace.png) · [查看时间线标记](docs/timeline.png) · [查看归档排版](docs/archive.png)
 
 ### 查找与回看
 
